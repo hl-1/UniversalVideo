@@ -13,7 +13,8 @@ from pydantic import Field
 from starlette.applications import Starlette
 from starlette.routing import Route
 
-from backend.modules.music.agent import auth, service
+from backend.modules.music.agent import auth, capabilities, diagnostics, service
+from backend.modules.music.agent.capabilities import Provider
 from backend.modules.music.agent.faults import ModelFault
 
 
@@ -44,23 +45,25 @@ async def list_music_categories(ctx: Context) -> dict:
 
 
 @server.tool()
-async def search_online_playlists(ctx: Context, provider: Literal["netease","qq"], query: Annotated[str,Field(min_length=1,max_length=100)],
+async def search_online_playlists(ctx: Context, provider: Provider, query: Annotated[str,Field(min_length=1,max_length=100)],
                             page: Annotated[int,Field(ge=1,le=10)]=1) -> dict:
-    """Find real online playlists by scene/mood/theme keyword."""
+    """Find online playlists by keyword. Netease/QQ failures or empty playlists automatically
+    use normal song search and return tracks plus fallback metadata. Analyze returned tracks;
+    do not repeat the same song search. Both routes share the existing task budget."""
     return await dispatch(ctx,"search_online_playlists",dict(provider=provider,query=query,page=page))
 
 
 @server.tool()
-async def get_playlist_tracks(ctx: Context, provider: Literal["netease","qq"], playlist_id: Annotated[str,Field(pattern=r"^\d{1,24}$")],
+async def get_playlist_tracks(ctx: Context, provider: Provider, playlist_id: Annotated[str,Field(pattern=r"^\d{1,24}$")],
                         offset: Annotated[int,Field(ge=0,le=1000)]=0, limit: Annotated[int,Field(ge=1,le=20)]=20) -> dict:
     """Get paginated tracks of an already retrieved online playlist."""
     return await dispatch(ctx,"get_playlist_tracks",dict(provider=provider,playlist_id=playlist_id,offset=offset,limit=limit))
 
 
 @server.tool()
-async def search_online_tracks(ctx: Context, provider: Literal["netease","qq","kugou"], query: Annotated[str,Field(min_length=1,max_length=100)],
+async def search_online_tracks(ctx: Context, provider: Provider, query: Annotated[str,Field(min_length=1,max_length=100)],
                          page: Annotated[int,Field(ge=1,le=20)]=1) -> dict:
-    """Search replacement tracks with stable provider identity."""
+    """Search songs using the same service as normal music search, with stable provider identity."""
     return await dispatch(ctx,"search_online_tracks",dict(provider=provider,query=query,page=page))
 
 
@@ -149,4 +152,9 @@ class LocalClient:
                 for t in result.tools if t.name != "save_playlist"]
 
     def call(self,name,arguments):
-        return asyncio.run(self.request(name,arguments))
+        if name in auth.READ_TOOLS:
+            capabilities.validate(name, arguments)
+        try:
+            return asyncio.run(self.request(name,arguments))
+        except BaseExceptionGroup as exc:
+            raise diagnostics.unwrap(exc) from None

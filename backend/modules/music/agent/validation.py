@@ -15,7 +15,7 @@ from backend.modules.music import sources as music
 from backend.infrastructure import network
 from backend.infrastructure.audio import probe_audio
 from backend.infrastructure.runtime import executable_name
-from backend.modules.music.agent import work
+from backend.modules.music.agent import diagnostics, work
 
 
 def normalize(value):
@@ -44,19 +44,30 @@ def local_path(track):
 
 
 @contextmanager
-def audio_file(track, charge, allow_network, check=None):
+def audio_file(track, charge, allow_network, check=None, verify=None):
     if check:
         check()
     local = local_path(track)
     if local:
+        if verify:
+            verify(local, "本地完整文件")
         yield local, "本地完整文件"
         return
     batch = work.current.get()
     cached = batch.resources.cached_audio(track) if batch else None
     if cached:
-        batch.resources.record("audio_download", cached=True)
-        yield cached
-        return
+        try:
+            if verify:
+                verify(*cached)
+        except Exception as exc:
+            network.raise_if_guarded(exc)
+            batch.resources.discard_audio(track)
+            diagnostics.emit("audio_source", "failed", error=exc, provider=cached[1])
+        else:
+            batch.resources.record("audio_download", cached=True)
+            diagnostics.emit("audio_download", "succeeded", cache_hit=True, song=track.get("title"))
+            yield cached
+            return
     if not allow_network:
         raise RuntimeError("禁止联网且没有本地完整音频")
     if track["provider"] not in {"netease", "qq", "kugou"}:
@@ -65,30 +76,34 @@ def audio_file(track, charge, allow_network, check=None):
     retained = False
     try:
         path = Path(folder.name)/"audio.media"
-        with work.timing("audio_download"):
-            registered = music.Track.model_validate(track)
-            url, options, source = music.resolve(registered, {"http_headers": music.HEADERS, "socket_timeout": 10}, public_only=True)
+        def download(url, options, source):
             if check:
                 check()
-            with network.public_get(url, headers=options.get("http_headers"), stream=True, timeout=(5, 3)) as response:
-                with batch.closing(response.close) if batch else nullcontext():
-                    response.raise_for_status()
-                    total = 0
-                    started = time.monotonic()
-                    with path.open("wb") as output:
-                        for chunk in response.iter_content(256*1024):
-                            if check:
-                                check()
-                            if time.monotonic()-started > 45:
-                                raise RuntimeError("音频校验下载超时")
-                            total += len(chunk)
-                            if total > 32*1024*1024:
-                                raise RuntimeError("完整音频超过校验的 32 MiB 上限")
-                            output.write(chunk)
-            if response.headers.get("Content-Length") and total != int(response.headers["Content-Length"]):
-                raise RuntimeError("音频传输不完整")
+            with work.timing("audio_download"):
+                with network.public_get(url, headers=options.get("http_headers"), stream=True, timeout=(5, 3)) as response:
+                    with batch.closing(response.close) if batch else nullcontext():
+                        response.raise_for_status()
+                        total = 0
+                        started = time.monotonic()
+                        with path.open("wb") as output:
+                            for chunk in response.iter_content(256*1024):
+                                if check:
+                                    check()
+                                if time.monotonic()-started > 45:
+                                    raise RuntimeError("音频校验下载超时")
+                                total += len(chunk)
+                                if total > 32*1024*1024:
+                                    raise RuntimeError("完整音频超过校验的 32 MiB 上限")
+                                output.write(chunk)
+                if response.headers.get("Content-Length") and total != int(response.headers["Content-Length"]):
+                    raise RuntimeError("音频传输不完整")
             if check:
                 check()
+            if verify:
+                verify(path, source)
+        registered = music.Track.model_validate(track)
+        _, _, source = music.resolve(registered, {"http_headers": music.HEADERS, "socket_timeout": 10},
+                                     public_only=True, validate_source=download)
         if batch:
             retained = batch.resources.retain_audio(track, folder, path, source)
         yield path, source
@@ -112,11 +127,14 @@ def validate(track, charge, allow_network, check=None):
         else:
             result["reason"] = "无法在当前网络设置下核对歌曲身份"
             return result
-        with audio_file(track, charge, allow_network, check) as (path, source):
+        verified = False
+        def verify(path, source):
+            nonlocal verified
+            verified = True
             with work.timing("audio_probe"):
                 info = work.probe(path, library.FFMPEG_DIR, check) if check else probe_audio(path, library.FFMPEG_DIR)
             duration = info["duration"]
-            result.update(playable=True, duration=round(duration, 3), source=source)
+            result.update(playable=True, identity=True, duration=round(duration, 3), source=source)
             expected = track.get("duration")
             if source == "本地完整文件" and not expected:
                 expected = duration
@@ -136,12 +154,18 @@ def validate(track, charge, allow_network, check=None):
                     result["reason"] = "音轨存在解码错误"
                 else:
                     result.update(full=True, reason="完整音频已探测并校验时长")
+            if not result["full"] and expected and expected > 0:
+                from backend.modules.music.agent.faults import SourceFault
+                raise SourceFault("AUDIO_INCOMPLETE", result["reason"])
+        with audio_file(track, charge, allow_network, check, verify=verify) as (path, source):
+            if not verified:
+                verify(path, source)
     except Exception as exc:
         from backend.modules.music.agent.budget import BudgetExceeded
         from fastapi import HTTPException
         if isinstance(exc, (BudgetExceeded, HTTPException)) or getattr(exc, "agent_policy_error", False):
             raise
-        result["reason"] = str(exc)[:200]
+        result["reason"] = diagnostics.classify(exc, track.get("provider"), "audio_probe")["message"]
     finally:
         batch = work.current.get()
         if batch:

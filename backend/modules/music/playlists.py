@@ -37,6 +37,9 @@ def validate_url(url: str) -> str:
 
 
 def request(url: str, stop: threading.Event, *, params=None, as_json=True):
+    from backend.modules.music.agent import diagnostics
+    host = urlparse(url).hostname or ""
+    provider = "kugou" if host.endswith("kugou.com") else "netease" if host.endswith("163.com") else "qq"
     if params:
         url += ("&" if "?" in url else "?") + urlencode(params)
     # Use a session to keep redirect handling in public_get; every hop is checked.
@@ -44,6 +47,7 @@ def request(url: str, stop: threading.Event, *, params=None, as_json=True):
         if stop.is_set():
             raise PlaylistError("歌单读取已取消。")
         try:
+            diagnostics.emit("source_request", "started", provider=provider)
             with requests.Session() as session:
                 with public_get(url, session=session, validate=validate_url, stream=True,
                                 headers={"User-Agent": "Mozilla/5.0", "Referer": "https://y.qq.com/"}, timeout=(5, 15)) as response:
@@ -57,14 +61,19 @@ def request(url: str, stop: threading.Event, *, params=None, as_json=True):
                             raise PlaylistError("平台响应过大，请缩小导入范围。")
                         chunks.append(chunk)
                     body = b"".join(chunks).decode("utf-8", errors="replace")
-                    return json.loads(body) if as_json else (response.url, body)
+                    result = json.loads(body) if as_json else (response.url, body)
+                    diagnostics.emit("source_request", "succeeded", provider=provider, http_status=response.status_code,
+                                     business_code=result.get("code", result.get("errcode")) if isinstance(result, dict) else None)
+                    return result
         except requests.RequestException as exc:
+            diagnostics.emit("source_request", "failed", provider=provider, error=exc)
             status = exc.response.status_code if exc.response is not None else None
             if attempt == 2 or status is not None and status != 429 and status < 500:
                 raise PlaylistError("平台暂不可访问或请求受限，请稍后重试，也可使用截图或文本导入。") from exc
             if stop.wait(0.5 * (2 ** attempt)):
                 raise PlaylistError("歌单读取已取消。") from exc
         except (json.JSONDecodeError, UnicodeError) as exc:
+            diagnostics.emit("source_request", "failed", provider=provider, error=exc)
             raise PlaylistError("平台未返回有效歌单，可能需要登录或接口已变化。") from exc
 
 
@@ -233,7 +242,9 @@ def read(provider, identifier, stop, *, start=1, limit=MAX_TRACKS, explicit_rang
                     break
     except RangeRequired:
         raise
-    except Exception:
+    except Exception as exc:
+        from backend.infrastructure.network import raise_if_guarded
+        raise_if_guarded(exc)
         if not tracks or stop.is_set():
             raise
         warnings.append("后续曲目读取失败，已保留已读取部分；可重新导入剩余范围。")

@@ -103,15 +103,23 @@ def platform_lyrics(track):
 
 
 def remote(track):
+    from backend.modules.music.agent import diagnostics
     error = None
     try:
+        diagnostics.emit("lyrics", "started", provider=track.get("provider"), song=track.get("title"))
         value = platform_lyrics(track)
         if value is not None:
+            diagnostics.emit("lyrics", "succeeded", provider=track.get("provider"), song=track.get("title"))
             return value
+        diagnostics.emit("lyrics", "empty", provider=track.get("provider"), song=track.get("title"))
     except (ValueError, requests.RequestException) as exc:
         network.raise_if_guarded(exc)
+        diagnostics.emit("lyrics", "failed", provider=track.get("provider"), song=track.get("title"), error=exc)
         error = exc
-    fallback = lrclib(track['title'], track.get('artist') or '', track.get('duration'), track.get('album') or '')
+    with diagnostics.span("lyrics", provider="lrclib", song=track.get("title")):
+        fallback = lrclib(track['title'], track.get('artist') or '', track.get('duration'), track.get('album') or '')
+    if not fallback['text'] and not fallback.get('instrumental'):
+        diagnostics.emit("lyrics", "empty", provider="lrclib", song=track.get("title"))
     if error is not None and not fallback['text'] and not fallback.get('instrumental'):
         raise ValueError('平台歌词服务失败，备用来源未匹配到歌词') from error
     return fallback

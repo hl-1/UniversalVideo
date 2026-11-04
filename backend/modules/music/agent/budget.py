@@ -6,7 +6,7 @@ import secrets
 from fastapi import HTTPException
 
 from backend.modules.music import library
-from backend.modules.music.agent import store
+from backend.modules.music.agent import diagnostics, store
 from backend.modules.music.agent.faults import ModelFault, ModelOutputError
 from backend.modules.music.agent.models import POLICY_VERSION
 
@@ -69,6 +69,7 @@ def reserve(run_id, amount, phase, signature, deadline, correction=False):
             used["decisions"] = used.get("decisions", 0) + 1
         if correction:
             used["corrections"] = used.get("corrections", 0) + 1
+        ctx = diagnostics.append(ctx, diagnostics.build(phase, "started", run_id=run_id, request_id=request["id"], reserved=amount))
         store.update(cursor, row, context=ctx | {"budget": used, "model_requests": ledger + [request],
                      "stage": phase, "message": {"parse": "正在理解听歌需求", "planning": "正在调整检索方案",
                          "semantic": "正在分析歌词与场景适配"}.get(phase, "正在执行模型请求")})
@@ -77,7 +78,7 @@ def reserve(run_id, amount, phase, signature, deadline, correction=False):
         return request
 
 
-def settle(run_id, request_id, actual=None, error=None, dispatched=None, usage_details=None):
+def settle(run_id, request_id, actual=None, error=None, dispatched=None, usage_details=None, admission_rejected=False):
     """Accounting alone may finish after cancellation/lease change, exactly once."""
     marker = store.execution_lease.set(None)
     try:
@@ -102,7 +103,19 @@ def settle(run_id, request_id, actual=None, error=None, dispatched=None, usage_d
                 request["dispatched"] = dispatched
             confirmed = ctx.get("actual_tokens", 0) + (actual if actual is not None else 0)
             used = dict(ctx.get("budget", {})) | {"tokens": confirmed}
+            if admission_rejected and dispatched is False:
+                request['admission_rejected'] = True
+                used['model_calls'] = max(0, used.get('model_calls', 0)-1)
+                if request['phase'] == 'planning':
+                    used['decisions'] = max(0, used.get('decisions', 0)-1)
+                if request.get('correction'):
+                    used['corrections'] = max(0, used.get('corrections', 0)-1)
             updated = ctx | {"model_requests": ledger, "actual_tokens": confirmed, "budget": used}
+            updated = diagnostics.append(updated, diagnostics.build("budget", "succeeded" if actual is not None else "failed",
+                run_id=run_id, request_id=request_id, **usage(updated),
+                message="模型用量已结算" if actual is not None else "模型用量待核对，已停止后续调用"))
+            updated = diagnostics.append(updated, diagnostics.build(request["phase"], "failed" if error or actual is None else "succeeded",
+                run_id=run_id, request_id=request_id, message=error or ("模型响应已返回" if actual is not None else "模型用量待核对")))
             if actual is None or error:
                 updated["model_stop"] = error or "模型用量未确认，已停止后续调用"
             elif confirmed > min(TOKEN_LIMIT, ctx["limits"].get("tokens", TOKEN_LIMIT)):
@@ -120,9 +133,10 @@ def settle(run_id, request_id, actual=None, error=None, dispatched=None, usage_d
 class BudgetExceeded(RuntimeError):
     agent_policy_error = True
 
-    def __init__(self, message, resource=None):
+    def __init__(self, message, resource=None, *, details=None):
         super().__init__(message)
         self.resource = resource
+        self.details = details or {}
 
 
 def charge(run_id, *, reserve_playback=False, **costs):
@@ -160,15 +174,31 @@ def charge(run_id, *, reserve_playback=False, **costs):
     return used
 
 
-def mark_step(run_id, tool, data=None, error=None, elapsed=0):
+def mark_step(run_id, tool, data=None, error=None, elapsed=0, arguments=None):
     with library.database() as cursor:
         row = store.get(cursor, run_id, lock=True)
         if row["status"] != "running":
             raise HTTPException(409, "任务已停止")
         step = {"tool": tool, "at": time.time(), "elapsed": round(elapsed, 3), "error": error,
                 "count": len((data or {}).get("tracks", (data or {}).get("playlists", [])))}
+        arguments = arguments or {}
+        step.update({k: arguments[k] for k in ("provider", "query", "playlist_id", "page") if k in arguments})
+        status = "limited" if error and error.get("code") == "BUDGET_EXHAUSTED" else "failed" if error else "empty" if not step["count"] and tool in {"search_my_music", "search_online_tracks", "search_online_playlists"} else "succeeded"
+        fallback = (data or {}).get("fallback")
+        message = f"{diagnostics.PROVIDERS.get(arguments.get('provider'), '音乐来源')}：歌单未返回可用结果，单曲搜索找到 {step['count']} 首歌曲" if fallback else None
+        event = diagnostics.build(tool, status, run_id=run_id, error=error, count=step["count"], elapsed_ms=round(elapsed*1000),
+                                  message=message,
+                                  **{k:step[k] for k in ("provider", "query", "playlist_id", "page") if k in step})
+        observation = {"tool":tool, "arguments":arguments, "count":step["count"], "error":error, "at":step["at"]}
+        if fallback:
+            observation["fallback"] = fallback
+            step["fallback"] = fallback
+        if tool == "list_music_categories":
+            observation["providers"] = (data or {}).get("providers", [])
+        context = diagnostics.append(row["context"], event) | {"message":event["message"],
+            "tool_results":(row["context"].get("tool_results", []) + [observation])[-12:]}
         store.update(cursor, row, steps=(row["steps"]+[step])[-200:],
-                     context=row["context"] | {"message": f"{tool} · {step['count']} 项"})
+                     context=context)
 
 
 def validation_only(row):

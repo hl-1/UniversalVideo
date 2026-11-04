@@ -36,6 +36,8 @@ from backend.modules.video import tasks as video_tasks
 from backend.modules.video import bilibili_session
 from backend.modules.delivery.api import router as delivery_router
 app = FastAPI(title="VideoDream API", version="1.0.0", lifespan=music_agent_mcp.lifespan, default_response_class=SafeJSONResponse)
+from backend.modules.music.agent import diagnostics as music_diagnostics
+app.add_event_handler("startup", music_diagnostics.configure)
 
 
 @app.exception_handler(RequestValidationError)

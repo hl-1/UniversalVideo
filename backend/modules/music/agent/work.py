@@ -184,9 +184,19 @@ def parallel(items, fn, workers, check=None):
 
 @contextmanager
 def timing(stage, cached=False):
+    from backend.modules.music.agent import diagnostics
     started = time.monotonic()
+    diagnostics.emit(stage, "started", cache_hit=cached)
     try:
         yield
+    except BaseException as exc:
+        diagnostics.emit(stage, "limited" if diagnostics.classify(exc)["code"] == "LIMIT_REACHED" else "failed",
+                         error=exc, elapsed_ms=round((time.monotonic()-started)*1000))
+        raise
+    else:
+        from backend.modules.music.agent.auth import READ_TOOLS
+        if stage not in READ_TOOLS:
+            diagnostics.emit(stage, "succeeded", cache_hit=cached, elapsed_ms=round((time.monotonic()-started)*1000))
     finally:
         batch = current.get()
         if batch:

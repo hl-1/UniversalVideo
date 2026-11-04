@@ -184,7 +184,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             gateway.reserve(child["id"], "embedding", {"model": "test", "base_url": "https://test.invalid"}, {}, 101)
 
-    def test_unknown_usage_blocks_user_calls_and_is_not_replayed(self):
+    def test_unknown_usage_is_scoped_to_root_and_still_reserves_daily_budget(self):
         row = self.task()
         model = {"model": "test", "base_url": "https://test.invalid"}
         call, _ = gateway.reserve(row["id"], "text", model, {"q": "unknown"}, 100)
@@ -192,10 +192,44 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with self.assertRaises(gateway.UsagePending):
             gateway.settle(call, {"text": "unknown"}, {}, dispatched=True)
         other = self.task()
-        with self.assertRaises(gateway.UsagePending):
-            gateway.reserve(other["id"], "text", model, {}, 10)
+        independent, _ = gateway.reserve(other["id"], "text", model, {}, 10)
+        gateway.settle(independent, None, {}, dispatched=False)
+        with self.assertRaises(gateway.UsagePending) as caught:
+            gateway.reserve(row['id'], 'text', model, {'q':'unknown'}, 100)
+        self.assertEqual(caught.exception.details['call_id'], call['id'])
+        restricted = self.task()
+        with db.database() as cursor:
+            cursor.execute('UPDATE agent_tasks SET `limits`=%s WHERE id=%s',
+                (store.encode(restricted['limits'] | {'daily_tokens':1}), restricted['id']))
+        with self.assertRaises(HTTPException):
+            gateway.reserve(restricted['id'], 'text', model, {}, 1)
         # Reconciliation is an accounting operation, separate from task resumption.
         gateway.settle(call, {"text": "known"}, {"total_tokens": 25}, dispatched=True)
+
+    def test_model_transport_failures_report_specific_causes_and_accounting(self):
+        from openai import APIStatusError
+        original = httpx.Client
+        for status, code in [(401,'MODEL_AUTH_FAILED'), (429,'MODEL_RATE_LIMITED'), (None,'MODEL_TIMEOUT')]:
+            with self.subTest(status=status):
+                row = self.task()
+                def fail(request):
+                    if status is None:
+                        raise httpx.ReadTimeout('test timeout', request=request)
+                    raise APIStatusError('provider refused', response=httpx.Response(status, request=request), body={})
+                def factory(**kwargs):
+                    return original(transport=httpx.MockTransport(fail), **kwargs)
+                expected = gateway.UsagePending if status is None else __import__('backend.modules.music.agent.faults',fromlist=['ModelFault']).ModelFault
+                with patch.object(gateway.httpx, 'Client', side_effect=factory), self.assertRaises(expected) as caught:
+                    gateway.invoke(row['id'], 'semantic', {'model':'test','base_url':'https://test.invalid'}, {},100,
+                                   lambda transport: transport.post('https://test.invalid/v1/chat/completions'))
+                error = caught.exception.details['cause'] if status is None else caught.exception.public_error
+                self.assertEqual(error['code'], code)
+                with db.database() as cursor:
+                    cursor.execute('SELECT state,actual_tokens,error_code FROM agent_model_calls WHERE task_id=%s', (row['id'],))
+                    call = cursor.fetchone()
+                self.assertEqual(call['error_code'],code)
+                self.assertEqual(call['actual_tokens'],None if status is None else 0)
+                self.assertEqual(call['state'],'unknown' if status is None else 'settled')
 
     def test_cancelled_late_response_settles_without_publishing(self):
         row = self.task()

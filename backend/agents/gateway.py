@@ -14,11 +14,12 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import convert_to_messages
 from langchain_openai import ChatOpenAI
 
-from backend.agents import config, store
+from backend.agents import config, store, tool_contracts
 from backend.infrastructure.database import database
 from backend.modules.accounts import service as accounts
 
 current_task = ContextVar("agent_current_task", default=None)
+business_reservation = ContextVar("agent_business_reservation", default=None)
 _clients, _clients_lock = {}, threading.Lock()
 
 
@@ -30,7 +31,40 @@ def cancel(task_id=None):
 
 
 class UsagePending(RuntimeError):
-    pass
+    agent_policy_error = True
+
+    def __init__(self, message, *, call_id=None, task_id=None, reserved_tokens=0, cause=None, phase=None):
+        super().__init__(message)
+        self.details = {"call_id":call_id, "task_id":task_id, "reserved_tokens":reserved_tokens,
+                        'cause':cause, 'phase':phase}
+
+
+class ModelAdmissionError(HTTPException):
+    def __init__(self, code, message, **details):
+        super().__init__(409, message)
+        self.public_error = {'code':code, 'message':message, 'retryable':False, 'details':details}
+
+
+def assert_available(cursor, task):
+    if task['status'] == 'waiting_usage':
+        cursor.execute("SELECT id,task_id,reserved_tokens,phase,`usage` FROM agent_model_calls WHERE root_task_id=%s AND state='unknown' ORDER BY created_at LIMIT 1",
+                       (task['root_id'] or task['id'],))
+        pending = cursor.fetchone()
+        if pending:
+            pending = store.decode(pending)
+            cause = pending['usage'].get('failure')
+            raise UsagePending((cause['message'] + '；用量待核对，已保留完成结果') if cause else
+                '当前任务有模型用量待核对，已保留完成结果并暂停后续付费调用',
+                call_id=pending['id'], task_id=pending['task_id'], reserved_tokens=pending['reserved_tokens'],
+                cause=cause, phase=pending['phase'])
+    store.assert_running(task)
+
+
+def check_task(task_id):
+    with database() as cursor:
+        task = store.get(cursor, task_id)
+        assert_available(cursor, task)
+        return task
 
 
 def tokens(value):
@@ -65,7 +99,9 @@ def reserve(task_id, phase, model, request, amount):
         cursor.execute("SELECT id FROM users WHERE id=%s FOR UPDATE", (task["user_id"],))
         root = store.get(cursor, task["root_id"] or task_id, lock=True)
         task = store.get(cursor, task_id, lock=True)
-        store.assert_running(task)
+        if root['status'] == 'waiting_usage':
+            assert_available(cursor, root)
+        assert_available(cursor, task)
         if task["status"] != "running" or root["status"] in config.TERMINAL or root["status"] == "waiting_usage":
             raise HTTPException(409, "任务已停止")
         fingerprint = store.digest({"phase": phase, "model": model["model"], "provider": model["base_url"], "request": request})
@@ -75,26 +111,34 @@ def reserve(task_id, phase, model, request, amount):
             if existing["state"] == "settled" and existing["response"] is not None:
                 return existing, True
             if existing["state"] != "settled":
-                raise UsagePending("先前请求尚未核对，禁止重复付费调用")
+                raise UsagePending("当前任务先前的模型请求尚未核对，已暂停重复付费调用",
+                    call_id=existing['id'], task_id=existing['task_id'], reserved_tokens=existing['reserved_tokens'])
         day = store.now().date()
-        cursor.execute("SELECT root_task_id,accounting_day,state,actual_tokens,reserved_tokens FROM agent_model_calls WHERE root_task_id=%s OR (user_id=%s AND accounting_day=%s) FOR UPDATE",
+        cursor.execute("SELECT id,task_id,root_task_id,accounting_day,state,actual_tokens,reserved_tokens FROM agent_model_calls WHERE root_task_id=%s OR (user_id=%s AND accounting_day=%s) FOR UPDATE",
                        (root["id"], task["user_id"], day))
         rows = cursor.fetchall()
-        if any(r["state"] == "unknown" for r in rows):
-            raise UsagePending("有模型用量待核对，后续付费调用已暂停")
+        pending = next((r for r in rows if r['state'] == 'unknown' and r['root_task_id'] == root['id']), None)
+        if pending:
+            raise UsagePending("当前任务有模型用量待核对，已暂停该任务后续付费调用",
+                call_id=pending['id'], task_id=pending['task_id'], reserved_tokens=pending['reserved_tokens'])
         # Locking reads are essential under MySQL REPEATABLE READ: admission
         # must see reservations committed while this transaction waited on user.
         charge = lambda r: r["actual_tokens"] if r["state"] == "settled" else r["reserved_tokens"]
         root_used = sum(charge(r) or 0 for r in rows if r["root_task_id"] == root["id"])
         daily_used = sum(charge(r) or 0 for r in rows if r["accounting_day"] == day)
-        if root_used + amount > root["limits"]["tokens"] or daily_used + amount > root["limits"]["daily_tokens"]:
-            raise HTTPException(409, "根任务或用户当日模型预算不足")
+        if root_used + amount > root['limits']['tokens']:
+            raise ModelAdmissionError('MODEL_TASK_BUDGET_INSUFFICIENT', '当前任务剩余模型额度不足，请求尚未发送',
+                phase=phase, dispatched=False, used=root_used, required=amount, limit=root['limits']['tokens'])
+        if daily_used + amount > root['limits']['daily_tokens']:
+            raise ModelAdmissionError('MODEL_DAILY_BUDGET_INSUFFICIENT', '今日剩余模型额度不足，请求尚未发送；待核对预留仍计入额度',
+                phase=phase, dispatched=False, used=daily_used, required=amount, limit=root['limits']['daily_tokens'])
         stamp = store.now()
         row = {"id": __import__("secrets").token_hex(16), "task_id": task_id, "root_task_id": root["id"],
                "user_id": task["user_id"], "accounting_day": day, "phase": phase,
                "provider": (urlparse(model["base_url"]).hostname or "configured")[:80], "model": model["model"],
                "state": "reserved", "request_hash": fingerprint, "attempt": existing["attempt"] + 1 if existing else 0, "reserved_tokens": amount,
-               "usage": {}, "pricing": pricing(model["model"]), "created_at": stamp, "updated_at": stamp}
+               "usage": {"business_request_id":business_reservation.get()} if business_reservation.get() else {},
+               "pricing": pricing(model["model"]), "created_at": stamp, "updated_at": stamp}
         cursor.execute("INSERT INTO agent_model_calls (" + ",".join(f"`{k}`" for k in row) + ") VALUES (" + ",".join(["%s"] * len(row)) + ")",
                        tuple(store.encode(v) if k in {"usage", "pricing"} and v is not None else v for k, v in row.items()))
         return row, False
@@ -112,6 +156,7 @@ def dispatch(call):
 
 
 def settle(call, response, usage, *, dispatched, error=None):
+    usage = call.get('usage', {}) | usage
     actual = usage.get("total_tokens")
     if not isinstance(actual, int) or isinstance(actual, bool) or actual < 0:
         actual = None if dispatched else 0
@@ -145,15 +190,25 @@ def settle(call, response, usage, *, dispatched, error=None):
             store.update(cursor, root, usage=root["usage"] | totals | {"unknown": unknown},
                          **({"status": "waiting_usage"} if unknown and root["status"] not in config.TERMINAL else {}))
     if actual is None:
-        raise UsagePending("模型未返回可核对用量，已暂停")
+        failure = usage.get('failure')
+        raise UsagePending((failure['message'] + '；请求已发送，用量待核对，已保留完成结果') if failure else
+            '模型服务未返回有效用量；请求已发送，用量待核对，已保留完成结果',
+            call_id=call['id'], task_id=call['task_id'], reserved_tokens=call['reserved_tokens'],
+            cause=failure, phase=call['phase'])
 
 
 def invoke(task_id, phase, model, request, amount, callback):
-    store.check(task_id)
-    accounts.active_worker(store.check(task_id)["user_id"])
-    call, replay = reserve(task_id, phase, model, request, amount)
+    from backend.modules.music.agent import diagnostics
+    accounts.active_worker(check_task(task_id)["user_id"])
+    try:
+        call, replay = reserve(task_id, phase, model, request, amount)
+    except Exception as exc:
+        diagnostics.emit(phase, 'rejected', run_id=task_id, error=exc, dispatched=False, persist=False)
+        raise
     if replay:
+        diagnostics.emit(phase, "succeeded", run_id=task_id, request_id=call["id"], cache_hit=True, persist=False)
         return call["response"]
+    diagnostics.emit(phase, "started", run_id=task_id, request_id=call["id"], reserved=amount, persist=False)
     sent = False
     def on_request(_):
         nonlocal sent
@@ -161,7 +216,7 @@ def invoke(task_id, phase, model, request, amount, callback):
         sent = True
     try:
         # No implicit retries, fallback providers or transactions across the network.
-        with httpx.Client(timeout=httpx.Timeout(60, connect=5), event_hooks={"request": [on_request]}) as transport:
+        with httpx.Client(timeout=httpx.Timeout(90 if phase == 'semantic' else 60, connect=5), event_hooks={"request": [on_request]}) as transport:
             with _clients_lock:
                 _clients.setdefault(task_id, set()).add(transport)
             try:
@@ -173,9 +228,19 @@ def invoke(task_id, phase, model, request, amount, callback):
                     if not _clients.get(task_id):
                         _clients.pop(task_id, None)
     except Exception as exc:
-        settle(call, None, {}, dispatched=sent, error=type(exc).__name__[:64])
-        raise RuntimeError("模型请求未完成，请检查服务配置") from None
+        failure = diagnostics.classify(exc, stage=phase if phase in {'parse','planning','semantic'} else 'semantic')
+        failure['details'] = {'phase':phase, 'call_id':call['id'], 'dispatched':sent,
+                              'exception_type':type(exc).__name__}
+        diagnostics.emit(phase, "failed", run_id=task_id, request_id=call["id"], error=failure,
+            exception_type=type(exc).__name__, dispatched=sent, persist=False)
+        # Explicit client rejections did not generate a response. Network/5xx outcomes remain unknown.
+        rejected = getattr(exc, 'status_code', None) in {400,401,402,403,404,422,429}
+        settle(call, None, {'failure':failure, **({'total_tokens':0} if rejected else {})},
+               dispatched=sent, error=failure['code'])
+        from backend.modules.music.agent.faults import ModelFault
+        raise ModelFault(failure['message'], code=failure['code'], details=failure['details']) from None
     settle(call, result, usage, dispatched=sent)
+    diagnostics.emit(phase, "succeeded", run_id=task_id, request_id=call["id"], actual=usage.get("total_tokens"), persist=False)
     store.check(task_id)  # Late responses settle but cannot publish after cancellation.
     return result
 
@@ -204,16 +269,20 @@ def reconcile(call_id, revision, actual, reference, admin_id):
             updated = store.update(cursor, row, usage=row["usage"] | totals,
                                    **({"status": "interrupted", "context": row["context"] | {"message": "用量已核对，可恢复任务"}} if not unknown and row["status"] == "waiting_usage" else {}))
         store.event(cursor, updated, "usage_reconciled", {"call_id": call_id, "actual_tokens": actual, "admin_id": str(admin_id)})
+        if task['kind'] in {'music_scene', 'music_profile'}:
+            from backend.agents.music_usage import reconcile_business
+            reconcile_business(cursor, task, call, actual, usage)
     return {"call_id": call_id, "state": "settled", "actual_tokens": actual}
 
 
 def chat(task_id, messages, tools=None, *, phase="text", max_output=4000, json_output=False, model=None):
     from backend.infrastructure.ai import load_config
     model = model or load_config("vision" if phase == "vision" else "text")
+    tools = tool_contracts.prepare(tools, model)
     request = {"messages": messages, "tools": tools, "max_output": max_output, "json": json_output}
     def send(transport):
         llm = ChatOpenAI(model=model["model"], base_url=model["base_url"], api_key=model["api_key"],
-                         max_retries=0, timeout=60, max_completion_tokens=max_output, http_client=transport,
+                         max_retries=0, timeout=90 if phase == 'semantic' else 60, max_completion_tokens=max_output, http_client=transport,
                          use_responses_api=model["model"].startswith(("gpt-6", "gpt-5.6")))
         bound = llm.bind_tools(tools) if tools else llm
         if json_output:

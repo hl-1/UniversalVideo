@@ -39,7 +39,19 @@ def execute(action, callback, reconcile=None):
         cursor.execute("SELECT * FROM agent_actions WHERE id=%s FOR UPDATE", (action["id"],))
         action = store.decode(cursor.fetchone())
         if action["status"] == "succeeded":
-            return action["result"]
+            pending = (action['result'] or {}).get('error') or {}
+            if action['kind'] != 'read' or pending.get('code') != 'MODEL_USAGE_PENDING':
+                return action["result"]
+            # An explicit resume after verified reconciliation may retry this read.
+            # While usage is unknown, retain the original wait instead of a 409.
+            from backend.agents import gateway
+            gateway.assert_available(cursor, task)
+            call_id = (pending.get('details') or {}).get('call_id')
+            cursor.execute("SELECT state FROM agent_model_calls WHERE id=%s AND task_id=%s", (call_id, task['id']))
+            call = cursor.fetchone()
+            if not call or call['state'] != 'settled':
+                raise gateway.UsagePending(pending['message'], **pending.get('details', {}))
+            action['status'] = 'pending'
         store.assert_running(task)
         if task["status"] != "running":
             raise HTTPException(409, "任务已停止")
@@ -61,7 +73,8 @@ def execute(action, callback, reconcile=None):
             raise
     with database() as cursor:
         cursor.execute("UPDATE agent_actions SET status='succeeded',result=%s,finished_at=%s,updated_at=%s WHERE id=%s", (store.encode(result), store.now(), store.now(), action["id"]))
-    store.check(action["task_id"])
+    from backend.agents import gateway
+    gateway.check_task(action["task_id"])
     return result
 
 

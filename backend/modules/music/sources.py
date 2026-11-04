@@ -150,11 +150,20 @@ search_cache: dict[tuple[str, str, int], tuple[float, list[Track]]] = {}
 
 def _json(url: str, *, params: dict | None = None, data: dict | None = None, payload: dict | None = None, referer: str | None = None):
     from backend.infrastructure.network import charge_request
-    charge_request()
-    headers = {**HEADERS, "Referer": referer or HEADERS["Referer"]}
-    response = requests.post(url, data=data, json=payload, headers=headers, timeout=(5, 15)) if data is not None or payload is not None else requests.get(url, params=params, headers=headers, timeout=(5, 15))
-    response.raise_for_status()
-    return response.json()
+    from backend.modules.music.agent import diagnostics
+    host = urlparse(url).hostname or ""
+    source = ("netease" if host.endswith("163.com") else "qq" if host.endswith("qq.com") else
+              "kugou" if host.endswith("kugou.com") else "GD 音乐台" if "gdstudio" in host else
+              "Vkeys" if host == "api.vkeys.cn" else "LZM" if host == "music.lzmhhh.com" else "音乐来源")
+    with diagnostics.span("source_request", provider=source) as trace:
+        charge_request()
+        headers = {**HEADERS, "Referer": referer or HEADERS["Referer"]}
+        response = requests.post(url, data=data, json=payload, headers=headers, timeout=(5, 15)) if data is not None or payload is not None else requests.get(url, params=params, headers=headers, timeout=(5, 15))
+        response.raise_for_status()
+        result = response.json()
+        trace.update(http_status=response.status_code,
+                     business_code=result.get("code", result.get("error_code", result.get("errcode"))) if isinstance(result, dict) else None)
+        return result
 
 
 def _clean(value) -> str:
@@ -231,7 +240,8 @@ def _qq_call(key: str, module: str, method: str, params: dict) -> dict:
     })
     part = data.get(key) or {}
     if part.get("code", -1) != 0:
-        raise RuntimeError("QQ 音乐接口暂不可用或要求登录。")
+        from backend.modules.music.agent.faults import SourceFault
+        raise SourceFault("SOURCE_BUSINESS_ERROR", "QQ 音乐接口暂不可用或要求登录", business_code=part.get("code", data.get("code")))
     return part.get("data") or {}
 
 
@@ -300,17 +310,20 @@ def _search_impl(provider: Provider, query: str, page: int = 1) -> list[Track]:
     if provider == "netease":
         data = _json("https://music.163.com/api/search/get/web", data={"s": query, "type": 1, "limit": SEARCH_PAGE_SIZE, "offset": (page - 1) * SEARCH_PAGE_SIZE}, referer="https://music.163.com/")
         if data.get("code", 200) != 200:
-            raise RuntimeError("网易云搜索接口返回业务错误")
+            from backend.modules.music.agent.faults import SourceFault
+            raise SourceFault("SOURCE_BUSINESS_ERROR", "网易云拒绝单曲搜索请求", business_code=data.get("code"))
         tracks = [_netease_track(item) for item in data.get("result", {}).get("songs", [])]
     elif provider == "qq":
         data = _json("https://c.y.qq.com/soso/fcgi-bin/client_search_cp", params={"w": query, "p": page, "n": SEARCH_PAGE_SIZE, "format": "json", "aggr": 1, "new_json": 1})
         if data.get("code", 0) != 0:
-            raise RuntimeError("QQ 搜索接口返回业务错误")
+            from backend.modules.music.agent.faults import SourceFault
+            raise SourceFault("SOURCE_BUSINESS_ERROR", "QQ 拒绝单曲搜索请求", business_code=data.get("code"))
         tracks = [_qq_track(item) for item in data.get("data", {}).get("song", {}).get("list", [])]
     else:
         data = _json("https://songsearch.kugou.com/song_search_v2", params={"keyword": query, "page": page, "pagesize": SEARCH_PAGE_SIZE, "platform": "WebFilter", "filter": 2}, referer="https://www.kugou.com/")
         if data.get("status", 1) != 1 or data.get("error_code", 0) != 0:
-            raise RuntimeError("酷狗搜索接口返回业务错误")
+            from backend.modules.music.agent.faults import SourceFault
+            raise SourceFault("SOURCE_BUSINESS_ERROR", "酷狗拒绝单曲搜索请求", business_code=data.get("error_code"))
         tracks = []
         for item in data.get("data", {}).get("lists", []):
             try:
@@ -351,6 +364,7 @@ def search(q: str = Query(min_length=1, max_length=100), source: Literal["all", 
 
 
 def _at38_url(track: Track) -> str:
+    from backend.modules.music.agent import diagnostics
     source_type = {"qq": "qq", "netease": "wy"}.get(track.provider)
     if not source_type:
         raise RuntimeError("at38 暂不支持该音乐平台。")
@@ -358,6 +372,7 @@ def _at38_url(track: Track) -> str:
               "filename": f"{track.artist} - {track.title}"}
     with requests.Session() as session:
         for attempt in range(2):
+            diagnostics.emit("audio_source", "started", provider="AT38", song=track.title)
             from backend.infrastructure.network import charge_request
             charge_request()
             response = session.get(AT38_URL, params=params, headers={**HEADERS, "Referer": AT38_URL}, timeout=(5, 15))
@@ -382,12 +397,16 @@ def _at38_url(track: Track) -> str:
 def resolve(track: Track, options: dict, *, public_only: bool = False,
             validate_source: Callable[[str, dict, str], None] | None = None) -> tuple[str, dict, str]:
     options = {**options, "http_headers": {**options.get("http_headers", {}), "Referer": track.webpage_url}}
+    from backend.modules.music.agent import diagnostics
     def accept(url, resolved, source):
         if validate_source:
             validate_source(url, resolved, source)
+        diagnostics.emit("audio_source", "succeeded", provider=source, song=track.title)
         return url, resolved, source
 
     try:
+        diagnostics.emit("audio_source", "skipped" if public_only else "started", provider=track.provider,
+                         song=track.title, message="当前校验使用公开解析源" if public_only else "开始解析原平台音源")
         if track.provider == "kugou" and not public_only:
             data = _json("https://www.kugou.com/yy/index.php", params={"r": "play/getdata", "hash": track.identifier}, referer="https://www.kugou.com/")
             media_url = (data.get("data") or {}).get("play_url")
@@ -408,9 +427,11 @@ def resolve(track: Track, options: dict, *, public_only: bool = False,
     except Exception as exc:
         from backend.infrastructure.network import raise_if_guarded
         raise_if_guarded(exc)
+        diagnostics.emit("audio_source", "failed", provider=track.provider, song=track.title, error=exc)
         pass
     # An incomplete recording is a failed candidate, so the backup is tried too.
     try:
+        diagnostics.emit("audio_source", "switching", provider={"netease":"GD 音乐台", "qq":"Vkeys", "kugou":"LZM"}.get(track.provider), song=track.title)
         if track.provider == "netease":
             data = _json(GD_API, params={"types": "url", "source": "netease", "id": track.identifier, "br": 320})
             media_url, source = data.get("url"), "GD音乐台 · music.gdstudio.xyz"
@@ -423,11 +444,14 @@ def resolve(track: Track, options: dict, *, public_only: bool = False,
             source = "LZM 音乐 · music.lzmhhh.com"
         if isinstance(media_url, str) and urlparse(media_url).scheme in ("http", "https"):
             return accept(media_url, options, source)
+        from backend.modules.music.agent.faults import SourceFault
+        raise SourceFault("SOURCE_NO_AUDIO", "备用来源未返回有效音频地址")
     except full_playback.PreparationExpired:
         raise
     except Exception as exc:
         from backend.infrastructure.network import raise_if_guarded
         raise_if_guarded(exc)
+        diagnostics.emit("audio_source", "failed", provider={"netease":"GD 音乐台", "qq":"Vkeys", "kugou":"LZM"}.get(track.provider), song=track.title, error=exc)
         pass
     if track.provider in {"qq", "netease"}:
         try:
@@ -438,6 +462,7 @@ def resolve(track: Track, options: dict, *, public_only: bool = False,
         except Exception as exc:
             from backend.infrastructure.network import raise_if_guarded
             raise_if_guarded(exc)
+            diagnostics.emit("audio_source", "failed", provider="AT38", song=track.title, error=exc)
             pass
     if track.provider == "kugou":
         raise RuntimeError("酷狗音乐未返回完整音源，当前歌曲可能需要付费或平台接口要求登录。")
