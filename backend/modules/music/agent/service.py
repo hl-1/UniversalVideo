@@ -11,7 +11,7 @@ from backend.modules.accounts import service as accounts
 from backend.modules.music import library
 from backend.modules.music import sources as music
 from backend.infrastructure import network
-from backend.modules.music.agent import auth, budget, features, platforms, store, validation, work
+from backend.modules.music.agent import auth, budget, capabilities, diagnostics, features, platforms, store, validation, work
 from backend.modules.music.agent.models import RunResult
 from backend.modules.music.agent.faults import ModelFault
 
@@ -92,6 +92,10 @@ def add_candidates(run_id, rows, source):
                 break
             value = payload.model_dump() | {"key": key, "user_id": row["user_id"], "source": source,
                 **{k:track[k] for k in ("filename", "local_url", "id", "playlist_hints") if track.get(k)}}
+            if row['context'].get('music_preferences'):
+                from backend.modules.music.preferences.identity import ensure
+                ident=ensure(cursor,row['user_id'],value)
+                value['preference_identity']={k:ident[k] for k in ('recording_key','work_key')}
             candidates.append(value)
             existing[key] = value
             returned.append(value)
@@ -165,12 +169,30 @@ def search_personal(run_id, query="", offset=0, limit=20):
             "has_more": offset+len(rows)<total and len(candidates)>0, "coverage": "已分页检索当前账号个人库"}
 
 
+def match_candidate(row, track):
+    return features.match(track,row['request']['parsed'],row['context'].get('music_preferences'))
+
+
+def refresh_preference_controls(cursor, row):
+    profile=row['context'].get('music_preferences')
+    if not profile:
+        return row
+    from backend.modules.music.preferences import service as preferences, store as preference_store
+    current=preference_store.profile(cursor,row['user_id'])
+    if current['control_revision'] != profile['control_revision']:
+        profile=profile|{'control_revision':current['control_revision'], 'controls':preferences.read_controls(cursor,row['user_id'])}
+        # Explicit exclusions may change while the task runs; recheck current controls.
+        profile['control_settings']={k:current['settings'].get(k,[]) for k in ('excluded_artists','confirmed_profile_items')}
+        row=row|{'context':row['context']|{'music_preferences':profile}}
+    return row
+
+
 def qualified(row):
     parsed = row["request"].get("parsed")
     if not parsed:
         return []
-    tracks = [t | {"match": features.match(t, parsed)} for t in row["context"].get("candidates", [])
-            if isinstance(t.get("title"), str) and isinstance(t.get("artist"), str) and features.match(t, parsed)["qualified"]]
+    tracks = [t | {"match": match_candidate(row, t)} for t in row["context"].get("candidates", [])
+            if isinstance(t.get("title"), str) and isinstance(t.get("artist"), str) and match_candidate(row, t)["qualified"]]
     if row["request"].get("effective_rule"):
         from backend.modules.social.rules import select
         tracks, _ = select(tracks, row["request"]["effective_rule"])
@@ -196,7 +218,7 @@ def artist_coverage(row):
     for artist in parsed.get("preferred_artists", []):
         tracks = [t for t in ctx.get("candidates", []) if features.matched_artists(t, [artist])][:5]
         evaluated = [t for t in tracks if t.get("analysis") and t.get("validation")]
-        qualified_count = sum(features.match(t, parsed)["qualified"] for t in evaluated)
+        qualified_count = sum(match_candidate(row, t)["qualified"] for t in evaluated)
         searches = [s for s in ctx.get("artist_searches", [])
                     if features.artist_identity(s["artist"]) == features.artist_identity(artist)]
         online = any(s["source"] != "personal" and s["success"] for s in searches)
@@ -210,7 +232,7 @@ def artist_coverage(row):
                          "candidate_count": len(tracks), "qualified_count": qualified_count, "status": status,
                          "complete": complete,
                          "reasons": list(dict.fromkeys(reason for t in evaluated
-                             for reason in features.match(t, parsed)["reasons"]))[:6]})
+                             for reason in match_candidate(row, t)["reasons"]))[:6]})
     return coverage
 
 
@@ -259,16 +281,16 @@ def result(row):
         artist_counts[chosen["artist"]] = artist_counts.get(chosen["artist"],0)+1
         chosen = dict(chosen)
         chosen.pop("user_id", None)
-        chosen["reason"] = f"{parsed['scene']}场景 · {chosen['source']['label']} · 匹配分 {chosen['match']['score']}"
+        chosen["reason"] = f"{(parsed['scene']+'场景') if parsed.get('scene') else '本次需求'} · {chosen['source']['label']} · 匹配分 {chosen['match']['score']}"
         if chosen["match"].get("matched_artists"):
-            chosen["reason"] += " · 歌手偏好 +20：" + "、".join(chosen["match"]["matched_artists"])
+            chosen["reason"] += (" · 命中本次优先歌手：" if chosen['match']['scoring_version']=='scene-profile-v1' else " · 歌手偏好 +20：") + "、".join(chosen["match"]["matched_artists"])
         chosen["reason"] = chosen["reason"][:600]
         chosen["unknown_features"] = [k for k,v in chosen.get("analysis",{}).get("features",{}).items() if v is None]
         ordered.append(chosen)
     gap_count = max(0, parsed["target_count"]-len(ordered)) if parsed["goal"]=="count" else 0
     gap_seconds = max(0, parsed["target_duration_minutes"]*60-duration)
-    rejected = [{"key":t["key"], "title":t["title"], "artist":t["artist"], "reasons":features.match(t, parsed)["reasons"]}
-                for t in row["context"].get("candidates",[]) if not features.match(t,parsed)["qualified"]]
+    rejected = [{"key":t["key"], "title":t["title"], "artist":t["artist"], "reasons":match_candidate(row, t)["reasons"]}
+                for t in row["context"].get("candidates",[]) if not match_candidate(row, t)["qualified"]]
     return RunResult.model_validate({"title":parsed["title"], "tracks":ordered, "duration_seconds":round(duration),
             "gap": {"count":gap_count,"seconds":round(gap_seconds), "primary":parsed["goal"]},
             "coverage":row["context"].get("coverage",{}) | ({"artists": artist_coverage(row)} if parsed.get("preferred_artists") else {}), "rejected":rejected,
@@ -314,7 +336,13 @@ def save(run_id, result_version, name=None):
 
 def execute(token, name, arguments):
     with auth.tool_scope(token,name) as (row,_):
-        with work.operation(row, lambda:check_active(row["run_id"])) as batch:
+        with diagnostics.scope(row["run_id"]), work.operation(row, lambda:check_active(row["run_id"])) as batch:
+            if name != "save_playlist":
+                try:
+                    capabilities.validate(name, arguments, row["context"]["limits"].get("sources", []))
+                except capabilities.ToolInputError as exc:
+                    diagnostics.emit("parameters", "rejected", tool=name, error=exc)
+                    raise
             before = batch.resources.snapshot()
             def guard():
                 current = batch.check()
@@ -385,7 +413,11 @@ def validate_batch(run_id, row, tracks, charge):
             batch.resources.discard_audio(track)
             return {"checked_at":time.time(), "identity":False, "playable":False,
                     "full":False, "reason":"未满足曲目语义或音频条件，已跳过完整播放下载"}
-        return validation.validate(track, charge, allow_network, check=batch.check)
+        with diagnostics.song(track):
+            value = validation.validate(track, charge, allow_network, check=batch.check)
+            diagnostics.emit("validate_tracks", "succeeded" if value.get("full") else "rejected",
+                             provider=track.get("provider"), message=value.get("reason"))
+            return value
     def prefetch(track):
         marker = work.prefetching.set(True)
         try:
@@ -456,7 +488,10 @@ def execute_scoped(token, name, arguments):
                 provider = arguments["provider"]
                 online_guard(row, provider)
                 if name == "search_online_playlists":
-                    data = platforms.search_playlists(provider,arguments["query"],arguments.get("page",1),charge)
+                    data = platforms.playlist_candidates(provider,arguments["query"],arguments.get("page",1),charge)
+                    if "tracks" in data:
+                        data["tracks"] = add_candidates(run_id, data["tracks"],
+                            {"kind":"online_search", "label":"在线单曲检索", "provider":provider})
                     with library.database() as cursor:
                         current = store.get(cursor,run_id,lock=True)
                         known = current["context"].get("online_playlists",[])
@@ -480,7 +515,8 @@ def execute_scoped(token, name, arguments):
                         coverage["online_playlists"] = online
                     else:
                         coverage["searches"] = (coverage.get("searches",[])+[{
-                            "provider":provider, "query":arguments["query"], "tool":name,
+                            "provider":provider, "query":arguments["query"],
+                            "tool":data.get("fallback", {}).get("tool", name),
                             "page":arguments.get("page",1), "count":len(data.get("tracks",data.get("playlists",[])))}])[-5:]
                     store.update(cursor,current,context=current["context"] | {"coverage":coverage})
             elif name in {"get_track_features","validate_tracks"}:
@@ -494,35 +530,47 @@ def execute_scoped(token, name, arguments):
                             value = {"features":{}, "evidence":{}, "checked_at":time.time(), "cached":False}
                             replace_candidate(run_id, track["key"], analysis=value, validation={
                                 "checked_at":time.time(), "identity":False, "playable":False, "full":False,
-                                "reason":"命中歌曲或歌手排除项，已跳过分析和下载"})
+                                "reason":features.metadata_rejection(track, parsed)+"，已跳过分析和下载"})
                             work.current.get().resources.record("metadata_reject")
                             data["tracks"].append({"key":track["key"], **value})
                         else:
                             eligible.append(track)
                     tracks = eligible
                     progress(run_id, "semantic", "正在分析候选歌曲", "、".join(t["title"] for t in tracks)[:300])
+                    saved = set()
+                    def completed(track, value):
+                        replace_candidate(run_id, track['key'], analysis=value)
+                        data['tracks'].append({'key':track['key'], **value})
+                        saved.add(track['key'])
                     values = features.analyze_many(run_id, tracks, charge, network_allowed(row),
-                        need_audio=parsed["scene"] in {"睡眠","游戏","运动","工作","专注","放松"}, check=work.current.get().check) if tracks else []
+                        need_audio=parsed["scene"] in {"睡眠","游戏","运动","工作","专注","放松"},
+                        check=work.current.get().check, on_result=completed) if tracks else []
                     for track, value in values:
-                        replace_candidate(run_id, track["key"], analysis=value)
-                        data["tracks"].append({"key":track["key"], **value})
+                        if track['key'] not in saved:
+                            completed(track, value)
                 if name == "validate_tracks" and not satisfied(check_active(run_id))[0]:
                     data["tracks"] = validate_batch(run_id, row, tracks, charge)
             else:
                 raise ValueError("Unknown tool")
         except budget.BudgetExceeded as exc:
-            error = {"code":"BUDGET_EXHAUSTED","message":str(exc),"budget":getattr(exc,"resource",None),"retryable":False}
+            error = {"code":"BUDGET_EXHAUSTED","message":str(exc),"budget":getattr(exc,"resource",None),
+                     "details":exc.details,"retryable":False}
         except HTTPException as exc:
             if exc.status_code in {401,503} or exc.detail=="任务已停止":
                 raise
-            error = {"code":str(exc.status_code),"message":str(exc.detail),"retryable":False}
+            error = diagnostics.classify(exc) if getattr(exc, 'public_error', None) else {"code":str(exc.status_code),"message":str(exc.detail),"retryable":False}
         except ModelFault as exc:
             # MCP transports exceptions as generic tool errors. Keep a typed stop envelope.
-            return {"data":{}, "error":{"code":"MODEL_STOP", "message":str(exc), "retryable":False}}
+            return {"data":{}, "error":diagnostics.classify(exc)}
         except Exception as exc:
-            if getattr(exc, "agent_policy_error", False):
-                raise
-            error = {"code":"SOURCE_UNAVAILABLE","message":"来源未返回有效数据，请尝试其他来源或候选","retryable":True}
+            root = diagnostics.unwrap(exc)
+            from backend.agents.gateway import UsagePending
+            if isinstance(root, UsagePending):
+                error = {'code':'MODEL_USAGE_PENDING', 'message':str(root), 'retryable':False, 'details':root.details}
+            elif getattr(root, "agent_policy_error", False):
+                raise root
+            else:
+                error = diagnostics.classify(root, arguments.get("provider"), name)
         if name in {"search_my_music", "search_online_tracks"}:
             query = arguments.get("query", "")
             artists = row["request"]["parsed"].get("preferred_artists", [])
@@ -533,7 +581,18 @@ def execute_scoped(token, name, arguments):
                     searches = current["context"].get("artist_searches", [])
                     record = {"artist": artist, "source": arguments.get("provider", "personal"), "success": error is None}
                     store.update(cursor, current, context=current["context"] | {"artist_searches": (searches + [record])[-40:]})
-        budget.mark_step(run_id,name,data,error,time.monotonic()-started)
+        budget.mark_step(run_id,name,data,error,time.monotonic()-started,arguments=arguments)
         after = current_run(run_id)["context"].get("budget",{})
         return {"data":data,"source":name,"coverage":data.get("coverage"),"error":error,
                 "elapsed":round(time.monotonic()-started,3),"cost":{k:v-before.get(k,0) for k,v in after.items()}}
+
+
+def remember_tool(run_id, name, arguments, data, error=None):
+    """Keep bounded observations, not lyrics/audio or whole tool responses."""
+    result = {"tool": name, "arguments": arguments, "count": len(data.get("tracks", data.get("playlists", []))),
+              "error": error, "at": time.time()}
+    if name == "list_music_categories":
+        result["providers"] = data.get("providers", [])
+    with library.database() as cursor:
+        row = store.get(cursor, run_id, lock=True)
+        store.update(cursor, row, context=row["context"] | {"tool_results": (row["context"].get("tool_results", []) + [result])[-12:]})

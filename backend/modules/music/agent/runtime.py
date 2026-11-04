@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from backend.modules.accounts import service as accounts
 from backend.modules.music import library
-from backend.modules.music.agent import auth, budget, features, mcp, model, service, skill, store, work
+from backend.modules.music.agent import auth, budget, capabilities, diagnostics, features, mcp, model, service, skill, store, work
 from backend.modules.music.agent.faults import ModelFault
 from backend.modules.music.agent.models import POLICY_VERSION
 from backend.modules.music.agent.scenes import SCENES, normalize_scene
@@ -63,13 +63,13 @@ def renew(run_id,worker,stop):
             return
 
 
-def stop_state(run_id,status,message,worker=None):
+def stop_state(run_id,status,message,worker=None,error=None):
     with library.database() as cursor:
         row = store.get(cursor,run_id,lock=True,include_deleted=True)
         if row["deleted"] or row["status"] not in {"pending","running"} or (worker and row["worker_id"]!=worker):
             return
         store.update(cursor,row,status=status,worker_id=None,lease_until=None,
-                     context=row["context"] | {"message":message,"waiting_reason":message})
+                     context=row["context"] | {"message":message,"waiting_reason":message, **({"error":error} if error else {})})
 
 
 def elapsed_charge(run_id,last):
@@ -87,8 +87,58 @@ def elapsed_charge(run_id,last):
 def summarize_candidates(row):
     return [{"key":t["key"],"title":t["title"],"artist":t["artist"],"source":t["source"],
              "analyzed":bool(t.get("analysis")),"validated":bool(t.get("validation")),
-             "match":features.match(t,row["request"]["parsed"])}
+             "match":service.match_candidate(row,t)}
             for t in row["context"].get("candidates",[])]
+
+
+def planning_messages(row, tools, adjust=False):
+    """Bound planner history while keeping the need, capabilities and failure evidence."""
+    import json
+    ctx = row["context"]
+    def arguments(value):
+        return {k:value[k] for k in ("provider", "query", "page", "playlist_id", "offset", "limit") if k in value}
+    observations = []
+    for item in ctx.get("tool_results", [])[-12:]:
+        observation = {"tool":item["tool"], "arguments":arguments(item.get("arguments", {})), "count":item.get("count", 0)}
+        if item.get("error"):
+            observation["error"] = {k:item["error"][k] for k in ("code", "message", "business_code") if k in item["error"]}
+        if item.get("fallback"):
+            observation["fallback"] = item["fallback"]
+        observations.append(observation)
+    attempted = []
+    for value in ctx.get("attempted_tools", []):
+        try:
+            name, args = json.loads(value)
+            if name in capabilities.OPERATIONS and isinstance(args, dict):
+                attempted.append({"tool":name, "arguments":arguments(args)})
+        except (ValueError, TypeError):
+            continue
+    candidates = []
+    for item in summarize_candidates(row)[-12:]:
+        match = item["match"]
+        candidates.append({"key":item["key"], "title":item["title"][:80], "artist":item["artist"][:80],
+            "analyzed":item["analyzed"], "validated":item["validated"],
+            "qualified":match["qualified"], "reasons":match["reasons"][:3]})
+    payload = {"request":row["request"]["parsed"],
+        "budget":ctx.get("budget", {}), "limits":ctx["limits"],
+        "candidate_status":candidates, "candidate_count":len(ctx.get("candidates", [])),
+        "provider_capabilities":capabilities.public(ctx["limits"].get("sources", [])),
+        "recent_tool_results":observations[-8:], "attempted_tools":attempted[-12:],
+        "source_errors":[o for o in observations if o.get("error") or o.get("fallback")][-3:],
+        "discovered_playlists":[{k:p[k][:120] if isinstance(p[k], str) else p[k]
+            for k in ("provider", "playlist_id", "name", "count") if k in p}
+            for p in ctx.get("online_playlists", [])[-10:]],
+        "instruction":("连续候选无增益，请调整检索词或来源；保留用户约束。" if adjust else
+            "优先读取已发现歌单；多个调用将按序校验执行；不得放宽用户约束。")}
+    messages = [{"role":"system", "content":skill.load()["text"]}, {"role":"user", "content":""}]
+    def estimate():
+        messages[-1]["content"] = store.encode(payload)
+        return model.input_tokens(messages, tools)
+    for key in ("candidate_status", "discovered_playlists", "recent_tool_results", "attempted_tools"):
+        while estimate() > model.INPUT_LIMITS["planning"] and payload[key]:
+            payload[key] = payload[key][len(payload[key])//2+1:]
+    estimate()
+    return messages
 
 
 def run(run_id):
@@ -118,50 +168,101 @@ def run(run_id):
         heartbeat = threading.Thread(target=renew,args=(run_id,row["worker_id"],stop),daemon=True)
         heartbeat.start()
         worker = row["worker_id"]
-        with store.worker_scope(run_id, worker):
+        with store.worker_scope(run_id, worker), diagnostics.scope(run_id):
             if row["request"].get("kind") == "daily_discovery":
                 from backend.modules.music.discovery.service import execute
                 execute(row)
             else:
                 execute_run(row, last)
-    except (budget.BudgetExceeded, ModelFault) as exc:
+    except Exception as caught:
+        handle_failure(run_id, worker, diagnostics.unwrap(caught))
+    finally:
+        stop.set()
+        if heartbeat:
+            heartbeat.join(timeout=2)
+
+
+def handle_failure(run_id, worker, exc):
+    from backend.agents.gateway import UsagePending
+    if isinstance(exc, UsagePending):
+        # Accounting waits retain completed work and never become a source/model failure.
+        marker = store.execution_lease.set(None)
+        try:
+            with library.database() as cursor:
+                row = store.get(cursor, run_id, lock=True, include_deleted=True)
+                if row['status'] != 'running' or worker and row['worker_id'] != worker:
+                    return
+                pending = exc.details | {'message':str(exc), 'scope':'task'}
+                context = row['context'] | {'error':None, 'usage_pending':pending, 'message':str(exc)}
+                changes = {'status':'usage_pending', 'worker_id':None, 'lease_until':None, 'context':context}
+                if row['request'].get('parsed'):
+                    changes['result'] = service.result(row)
+                store.update(cursor, row, **changes)
+        finally:
+            store.execution_lease.reset(marker)
+        return
+    if isinstance(exc, budget.BudgetExceeded) and finish_limited(run_id, worker, exc):
+        return
+    error = diagnostics.classify(exc, stage="planning" if isinstance(exc, APIStatusError) else None)
+    if isinstance(exc, budget.BudgetExceeded):
+        error = {"code":"BUDGET_EXHAUSTED", "message":str(exc), "retryable":False, "budget":exc.resource}
+    elif isinstance(exc, redis.RedisError):
+        error = {"code":"AUTH_SERVICE_UNAVAILABLE", "message":"认证服务不可用，恢复后继续", "retryable":True}
+    diagnostics.emit("lifecycle", "failed", run_id=run_id, error=error, persist=False,
+                     exception_type=type(exc).__name__)
+    if isinstance(exc, (budget.BudgetExceeded, ModelFault)):
         try:
             with library.database() as cursor:
                 current = store.get(cursor,run_id,lock=True)
                 if current["status"]=="running" and current["worker_id"]==worker and current["request"].get("parsed"):
-                    store.update(cursor,current,context=current["context"] | {"message":str(exc),"stop_reason":str(exc),
-                        **({"model_stop":str(exc)} if isinstance(exc, ModelFault) else {})})
+                    store.update(cursor,current,context=current["context"] | {"message":error["message"],"stop_reason":error["message"], "error":error,
+                        **({"model_stop":error["message"]} if isinstance(exc, ModelFault) else {})})
                     finish_after = True
                 else:
                     finish_after = False
             if finish_after:
                 finish(run_id,None,worker)
             else:
-                stop_state(run_id,"failed",str(exc),worker)
-        except Exception:
-            logger.exception("Cannot persist exhausted task")
-    except redis.RedisError:
-        stop_state(run_id,"waiting_auth","认证服务不可用，恢复后继续",worker)
-    except HTTPException as exc:
-        stop_state(run_id,"waiting_auth" if exc.status_code in {401,503} else "failed",str(exc.detail),worker)
-    except APIStatusError as exc:
+                stop_state(run_id,"failed",error["message"],worker,error)
+        except Exception as failure:
+            logger.warning("Cannot persist exhausted task run=%s type=%s", run_id, type(failure).__name__)
+    elif isinstance(exc, redis.RedisError):
+        stop_state(run_id,"waiting_auth",error["message"],worker,error)
+    elif isinstance(exc, HTTPException):
+        stop_state(run_id,"waiting_auth" if exc.status_code in {401,503} else "failed",error["message"],worker,error)
+    elif isinstance(exc, APIStatusError):
         messages = {401:"AI 服务密钥无效，请更新配置后重试",402:"AI 服务余额不足，请充值或更换配置后重试",
                     429:"AI 服务请求受限，请稍后重试"}
-        stop_state(run_id,"failed",messages.get(exc.status_code,"AI 服务调用失败，请检查配置后重试"),worker)
-    except Exception as exc:
-        logger.exception("Music agent failed")
-        # Do not persist endpoint URLs, API errors containing headers, or model reasoning.
-        message = str(exc) if isinstance(exc,RuntimeError) and ("模型" in str(exc) or "Skill" in str(exc)) else "执行失败，请检查 AI 配置、平台来源或服务日志后重试"
+        stop_state(run_id,"failed",messages.get(exc.status_code,"AI 服务调用失败，请检查配置后重试"),worker,error)
+    else:
         try:
             current = service.current_run(run_id)
-            auth.check_session(current["user_id"],current["context"]["session_id"])
-            stop_state(run_id,"failed",message[:300],worker)
+            if not current["context"].get("background"):
+                auth.check_session(current["user_id"],current["context"]["session_id"])
+            stop_state(run_id,"failed",error["message"],worker,error)
         except (HTTPException,redis.RedisError):
             stop_state(run_id,"waiting_auth","请重新认证后继续任务",worker)
-    finally:
-        stop.set()
-        if heartbeat:
-            heartbeat.join(timeout=2)
+
+
+def finish_limited(run_id, worker, exc):
+    """An execution limit is a completed partial outcome, with no new paid calls."""
+    with library.database() as cursor:
+        row = store.get(cursor, run_id, lock=True)
+        if row["request"].get("kind") == "daily_discovery":
+            return False
+        if row["status"] != "running" or worker and row["worker_id"] != worker:
+            return True
+        message = diagnostics.safe(str(exc))
+        completion = {"kind":"limit", "resource":exc.resource, "message":message, "details":exc.details}
+        context = row["context"] | {"completion":completion, "stop_reason":message, "error":None}
+        event = diagnostics.build(exc.details.get("phase", "lifecycle"), "limited", run_id=run_id,
+                                  message=message+"，正在整理已有结果", **exc.details)
+        changes = {"context":diagnostics.append(context, event)}
+        if not row["request"].get("parsed"):
+            changes["request"] = row["request"] | {"parsed":model.offline_parse(row["request"]["need"], row["request"].get("preferences", {}))}
+        store.update(cursor, row, **changes)
+    finish(run_id, None, worker)
+    return True
 
 
 def preferred_artist_tool(row, attempted):
@@ -223,6 +324,11 @@ def preferred_artist_tool(row, attempted):
 
 def pending_tool(row, attempted):
     """Drain discovered work without spending another model/search round."""
+    adjustment = row["context"].get("adjustment_playlist")
+    if adjustment:
+        arguments = {"provider":adjustment["provider"], "playlist_id":adjustment["playlist_id"], "offset":0, "limit":20}
+        if store.tool_signature("get_playlist_tracks", arguments) not in attempted:
+            return "get_playlist_tracks", arguments
     priority = set(row["context"].get("adjustment_candidates", []))
     if priority:
         size = service.batch_size(row)
@@ -287,6 +393,39 @@ def pending_tool(row, attempted):
             call = available("search_online_tracks", {"provider":provider, "query":query, "page":1})
             if call:
                 return call
+    return fallback_tool(row, attempted)
+
+
+def fallback_tool(row, attempted):
+    """Rotate compatible sources after observed empty/failed calls, within the same budget."""
+    ctx, parsed = row["context"], row["request"]["parsed"]
+    if (not ctx.get("tool_results") or parsed["source_mode"] == "personal_only" or not service.network_allowed(row)
+            or budget.validation_only(row) or ctx.get("budget", {}).get("search_rounds", 0) >= ctx["limits"]["search_rounds"]):
+        return None
+    sources = [p for p in ctx["limits"].get("sources", []) if p in capabilities.PROVIDERS]
+    history = []
+    import json
+    for signature in attempted:
+        try:
+            name, arguments = json.loads(signature)
+            if isinstance(arguments, dict) and name in {"search_online_playlists", "search_online_tracks"}:
+                history.append((name, arguments.get("provider")))
+        except (ValueError, TypeError):
+            continue
+    history.extend(("search_online_tracks", item.get("arguments", {}).get("provider"))
+                   for item in ctx.get("tool_results", []) if item.get("fallback"))
+    query = (parsed.get("query") or model.search_query(parsed))[:100]
+    # Cover other providers before repeating a provider using another operation.
+    routes = [(name, provider) for name in ("search_online_playlists", "search_online_tracks") for provider in sources]
+    routes.sort(key=lambda route: sum(p == route[1] for _, p in history))
+    for name, provider in routes:
+        if (name, provider) in history:
+            continue
+        arguments = {"provider":provider, "query":query, "page":1}
+        if store.tool_signature(name, arguments) not in attempted:
+            diagnostics.emit("tools", "switching", run_id=row["run_id"], provider=provider, tool=name,
+                             message=f"尝试{diagnostics.PROVIDERS[provider]}的其他可用检索路线", persist=False)
+            return name, arguments
     return None
 
 
@@ -326,7 +465,7 @@ def prioritize_adjustment(row, name, response, client, attempted):
     """Evaluate the changed source before returning to the original rejected pool."""
     run_id = row["run_id"]
     previous = {t["key"] for t in row["context"].get("candidates", [])}
-    if name == "search_online_playlists":
+    if name == "search_online_playlists" and not response.get("data", {}).get("fallback"):
         playlists = response.get("data", {}).get("playlists", [])
         known = {(p["provider"], p["playlist_id"]) for p in row["context"].get("online_playlists", [])}
         playlist = next((p for p in playlists if (p["provider"], p["playlist_id"]) not in known), None)
@@ -336,16 +475,37 @@ def prioritize_adjustment(row, name, response, client, attempted):
         record_attempt(run_id, "get_playlist_tracks", arguments, attempted)
         response = client.call("get_playlist_tracks", arguments)
     error = response.get("error") or {}
-    if error.get("code") == "MODEL_STOP":
-        raise ModelFault(error["message"])
+    if error.get('code', '').startswith('MODEL_'):
+        raise ModelFault(error['message'], code=error['code'], details=error.get('details'))
     if error.get("code") == "BUDGET_EXHAUSTED":
-        raise budget.BudgetExceeded(error["message"], error.get("budget"))
+        raise budget.BudgetExceeded(error["message"], error.get("budget"), details=error.get("details"))
     keys = [t["key"] for t in response.get("data", {}).get("tracks", []) if t["key"] not in previous]
     if not keys:
         raise budget.BudgetExceeded("调整检索未发现不同候选，已结束无效探索", "no_progress")
     with library.database() as cursor:
         current = store.get(cursor, run_id, lock=True)
         store.update(cursor, current, context=current["context"] | {"adjustment_candidates":keys})
+
+
+def queue_adjustment(row, name, response):
+    """Keep adjusted retrieval in the graph's action ledger and evaluate it first."""
+    data = response.get("data", {})
+    changes = {}
+    if name == "search_online_playlists" and not data.get("fallback"):
+        known = {(p["provider"], p["playlist_id"]) for p in row["context"].get("online_playlists", [])}
+        playlist = next((p for p in data.get("playlists", []) if (p["provider"], p["playlist_id"]) not in known), None)
+        if not playlist:
+            raise budget.BudgetExceeded("调整检索未发现新歌单，已结束无效探索", "no_progress")
+        changes["adjustment_playlist"] = {k:playlist[k] for k in ("provider", "playlist_id")}
+    else:
+        previous = {t["key"] for t in row["context"].get("candidates", [])}
+        keys = [t["key"] for t in data.get("tracks", []) if t["key"] not in previous]
+        if not keys:
+            raise budget.BudgetExceeded("调整检索未发现不同候选，已结束无效探索", "no_progress")
+        changes.update(adjustment_candidates=keys, adjustment_playlist=None)
+    with library.database() as cursor:
+        current = store.get(cursor, row["run_id"], lock=True)
+        store.update(cursor, current, context=current["context"] | changes)
 
 
 def execute_run(row, last):
@@ -364,7 +524,8 @@ def _execute_run(row, last):
     if loaded["version"]!=row["skill_version"]:
         raise RuntimeError("任务 Skill 版本已变化，请创建重试任务")
     if "parsed" not in row["request"]:
-        parsed = model.parse(run_id,row["request"],loaded)
+        with diagnostics.span("parse", run_id=run_id):
+            parsed = model.parse(run_id,row["request"],loaded)
         with library.database() as cursor:
             row = store.get(cursor,run_id,lock=True)
             row = store.update(cursor,row,request=row["request"] | {"parsed":parsed})
@@ -373,7 +534,7 @@ def _execute_run(row, last):
         stop_state(run_id,"waiting_input",parsed["clarification"],row["worker_id"])
         return
     client = mcp.LocalClient(auth.issue(row))
-    tools = client.tools()
+    tools = capabilities.planning_tools(row, client.tools())
     messages = [{"role":"system","content":loaded["text"]},
                 {"role":"user","content":store.encode({"request":parsed,"need":row["request"]["need"]})}]
     called = False
@@ -401,34 +562,30 @@ def _execute_run(row, last):
                     reason = f"网络额度进入播放校验预留区（{used.get('network_requests',0)}/{limits.get('network_requests',160)}），可校验候选已处理"
                 elif exhausted_search:
                     reason = f"已达到搜索{limits['search_rounds']}次上限，并已检查可用候选"
+                elif used.get("decisions", 0) >= limits["decisions"]:
+                    reason = "已达到规划次数上限，并已检查可用候选"
                 with library.database() as cursor:
                     current = store.get(cursor,run_id,lock=True)
-                    store.update(cursor,current,context=current["context"] | {"stop_reason":reason})
+                    context = current["context"] | {"stop_reason":reason}
+                    if budget.validation_only(row) or exhausted_search or used.get("decisions", 0) >= limits["decisions"]:
+                        context.update(error=None, completion={"kind":"limit", "resource":"search_rounds" if exhausted_search else
+                            "network_reserve" if budget.validation_only(row) else "decisions", "message":reason, "details":{}})
+                    store.update(cursor,current,context=context)
                 break
             name, arguments = action
             record_attempt(run_id, name, arguments, attempted)
             service.progress(run_id, "tools", "正在"+{"search_my_music":"检索个人音乐库", "get_track_features":"分析歌曲特征",
                 "validate_tracks":"校验完整播放", "get_playlist_tracks":"读取歌单歌曲"}.get(name, "检索候选"))
             data = client.call(name, arguments)
-            if (data.get("error") or {}).get("code") == "MODEL_STOP":
-                raise ModelFault(data["error"]["message"])
+            if (data.get('error') or {}).get('code', '').startswith('MODEL_'):
+                raise ModelFault(data['error']['message'], code=data['error']['code'], details=data['error'].get('details'))
             if (data.get("error") or {}).get("budget") == "network_reserve":
                 continue
             if (data.get("error") or {}).get("code") == "BUDGET_EXHAUSTED":
                 raise budget.BudgetExceeded(data["error"]["message"], data["error"].get("budget"))
             called = True
             continue
-        snapshot = {"candidate_status":summarize_candidates(row)[-12:],
-            "budget":used,"limits":limits,
-            "discovered_playlists":row["context"].get("online_playlists",[]),
-            "coverage":row["context"].get("coverage",{}),
-            "attempted_tools":sorted(attempted)[-12:],
-            "instruction":("10 distinct candidates gave no new qualified song. Diagnose reasons and use ONE different search query/source. Do not relax constraints."
-                if adjust else "Choose the next useful tool. Read discovered playlists before searching again. Stop when usable work exhausted.")}
-        messages = messages[:2] + [{"role":"user", "content":store.encode(snapshot)}]
-        while model.input_tokens(messages, tools) > 8000 and snapshot["candidate_status"]:
-            snapshot["candidate_status"] = snapshot["candidate_status"][len(snapshot["candidate_status"])//2+1:]
-            messages[-1]["content"] = store.encode(snapshot)
+        messages = planning_messages(row, tools, adjust)
         try:
             signature = hashlib.sha256(store.encode([messages, tools]).encode()).hexdigest()
             for attempt in range(2):
@@ -461,16 +618,25 @@ def _execute_run(row, last):
                 raise ModelFault("模型工具参数格式错误，已停止调用") from None
             if adjust and name not in {"search_online_playlists", "search_online_tracks"}:
                 raise ModelFault("连续无增益后的检索调整无效，已停止调用")
+            try:
+                capabilities.validate(name, arguments, row['context']['limits'].get('sources', []),
+                    allowed=[t['function']['name'] for t in tools])
+            except capabilities.ToolInputError as exc:
+                service.remember_tool(run_id, name, arguments if isinstance(arguments, dict) else {}, {}, diagnostics.classify(exc))
+                continue
             record_attempt(run_id, name, arguments, attempted)
             data = client.call(name,arguments)
             error = data.get("error") or {}
-            if error.get("code") in {"MODEL_STOP", "422", "403"}:
-                raise ModelFault(error["message"])
+            if error.get('code') == 'MODEL_USAGE_PENDING':
+                from backend.agents.gateway import UsagePending
+                raise UsagePending(error['message'], **error.get('details', {}))
+            if error.get('code', '').startswith('MODEL_') or error.get('code') in {'403', '422'}:
+                raise ModelFault(error['message'], code=error['code'], details=error.get('details'))
             if error.get("code") == "BUDGET_EXHAUSTED":
                 if error.get("budget") in {"search_rounds", "network_reserve"}:
                     drain = True
                     break
-                raise budget.BudgetExceeded(error["message"], error.get("budget"))
+                raise budget.BudgetExceeded(error["message"], error.get("budget"), details=error.get("details"))
             called = True
             messages.append({"role":"tool","tool_call_id":call["id"],"content":store.encode(data)})
             if adjust:
@@ -487,7 +653,10 @@ def finish(run_id,last,worker=None):
         from backend.modules.music.discovery.service import finish as daily_finish
         return daily_finish(run_id)
     with library.database() as cursor:
+        from backend.modules.music.preferences.store import lock_user
+        lock_user(cursor,current['user_id'])
         row = store.get(cursor,run_id,lock=True)
+        row = service.refresh_preference_controls(cursor,row)
         if row["status"]!="running" or (worker and row["worker_id"]!=worker) or row["lease_until"]<=time.time():
             return
         if last is not None:
@@ -510,14 +679,20 @@ def finish(run_id,last,worker=None):
         counts = {"candidates":len(candidates), "analyzed":sum(bool(t.get("analysis")) for t in candidates),
                   "evaluated":sum(bool(t.get("analysis") and t.get("validation")) for t in candidates),
                   "qualified":len(service.deduplicated(service.qualified(row)))}
-        status = "finished" if success else "partial" if result["tracks"] else "failed"
+        limited = (row["context"].get("completion") or {}).get("kind") == "limit"
+        status = "finished" if success else "partial" if result["tracks"] or limited else "failed"
         message = {"finished":"歌单已生成", "partial":"已结束生成，请查看部分结果和停止原因",
                    "failed":"未生成合格歌曲，请查看停止原因后重新生成"}[status]
+        if not success and row["context"].get("stop_reason"):
+            message = f"{row['context']['stop_reason']}；已生成 {len(result['tracks'])} 首合格歌曲"[:300]
+        if limited:
+            message = f"已结束并保留现有结果：{len(result['tracks'])} 首合格歌曲；{row['context']['stop_reason']}"[:300]
         performance = row["context"].get("performance", {}) | {"completion_seconds":round(
             row["context"].get("base_seconds", 0)+max(0, time.time()-row["context"].get("active_started_at", time.time())), 3)}
         store.update(cursor,row,status=status,result=result,result_version=row["result_version"]+1,
                      worker_id=None,lease_until=None,context=row["context"] | {"candidates":[],
                          "counts":counts, "stage":"done", "current_song":None,
+                         "analysis_failures":sum(bool((t.get('analysis', {}).get('evidence') or {}).get('analysis_error')) for t in candidates),
                          "message":message, "performance":performance})
 
 

@@ -74,6 +74,13 @@ def update(cursor, row, **changes):
     if not set(changes) <= allowed:
         raise ValueError("Invalid run update")
     merged = row | changes
+    from backend.modules.music.agent import diagnostics
+    if "status" in changes and row["status"] != merged["status"]:
+        event = diagnostics.build("lifecycle", {"running": "started", "finished": "succeeded", "cancelled": "cancelled"}.get(merged["status"], merged["status"]),
+                                  run_id=row["run_id"], message=merged["context"].get("message", "任务状态已更新"),
+                                  error=merged["context"].get("error") if merged["status"] in {"failed", "partial", "waiting_auth"} else None)
+        merged["context"] = diagnostics.append(merged["context"], event)
+        changes["context"] = merged["context"]
     if row["status"] == "running" and merged["status"] != "running":
         context = dict(merged["context"])
         used = dict(context.get("budget", {}))
@@ -85,7 +92,12 @@ def update(cursor, row, **changes):
         if merged["result"]:
             merged["result"] = merged["result"] | {"budget": used}
             changes["result"] = merged["result"]
-    if len(encode({k: merged[k] for k in ("request", "context", "steps", "result")}).encode()) > MAX_SNAPSHOT_BYTES:
+    def snapshot_size():
+        return len(encode({k: merged[k] for k in ("request", "context", "steps", "result")}).encode())
+    while snapshot_size() > MAX_SNAPSHOT_BYTES and merged["context"].get("diagnostics"):
+        merged["context"] = merged["context"] | {"diagnostics": merged["context"]["diagnostics"][1:]}
+        changes["context"] = merged["context"]
+    if snapshot_size() > MAX_SNAPSHOT_BYTES:
         raise HTTPException(413, "任务快照超过 512 KiB")
     merged["updated_at"] = time.time()
     fields = list(changes) + ["updated_at"]
@@ -150,6 +162,8 @@ def create(request, key, skill_version, parent=None, seed=None):
                    steps=[], result={}, policy_version=POLICY_VERSION, skill_version=skill_version, idempotency_key=key_hash,
                    revision=0, result_version=0, saved_playlist_id=None, saved_at=None, worker_id=None,
                    lease_until=now+60, created_at=now, updated_at=now, deleted=False)
+        from backend.modules.music.preferences.service import snapshot
+        row['context']['music_preferences'] = snapshot(cursor,uid)
         if seed is not None:
             candidates = []
             for track in seed:
@@ -161,6 +175,10 @@ def create(request, key, skill_version, parent=None, seed=None):
                 ttl = 604800 if (analysis.get('features') or {}).get('vocal_role', 'unknown') != 'unknown' else 86400
                 if now - (analysis.get('checked_at') or 0) > ttl:
                     track.pop('analysis', None)
+                from backend.modules.music.preferences.identity import ensure
+                if track.get('provider') and track.get('webpage_url'):
+                    ident=ensure(cursor,uid,track)
+                    track['preference_identity']={k:ident[k] for k in ('recording_key','work_key')}
                 candidates.append(track)
             row['context'].update(candidates=candidates, fill_missing=True)
         insert(cursor, row)
@@ -170,6 +188,8 @@ def create(request, key, skill_version, parent=None, seed=None):
 def insert(cursor, row):
     """Insert using the caller's transaction (daily quota and run are atomic)."""
     from backend.agents.music import attach
+    from backend.modules.music.agent import diagnostics
+    row["context"] = diagnostics.append(row["context"], diagnostics.build("lifecycle", "started", run_id=row["run_id"], message="任务已创建，等待执行"))
     attach(cursor, row)
     columns = list(row)
     cursor.execute("INSERT INTO music_recommendation_runs (" + ",".join(f"`{k}`" for k in columns) + ") VALUES (" + ",".join(["%s"]*len(columns)) + ")",
@@ -198,7 +218,7 @@ def public(row):
     qualified = service.deduplicated(service.qualified(row))
     counts = {"candidates":len(candidates), "analyzed":sum(bool(t.get("analysis")) for t in candidates),
               "evaluated":sum(bool(t.get("analysis") and t.get("validation")) for t in candidates),
-              "qualified":len(qualified)} if candidates else context.get("counts", {})
+              "qualified":len(qualified)} if candidates else {k:context.get("counts", {}).get(k, 0) for k in ("candidates", "analyzed", "evaluated", "qualified")}
     preview = [{k:t.get(k) for k in ("key", "title", "artist", "thumbnail")} for t in qualified[:5]]
     return {k: row[k] for k in ("run_id", "parent_run_id", "status", "request", "steps", "result", "revision",
                                "result_version", "saved_playlist_id", "saved_at", "created_at", "updated_at")} | {
@@ -206,4 +226,27 @@ def public(row):
             {"usage":budget.usage(context) if row["policy_version"] == POLICY_VERSION else {
                 "actual":context.get("actual_tokens", 0), "reserved":0, "unconfirmed":0, "legacy":True},
              "limits":{k:context["limits"].get(k) for k in ("tokens", "model_calls", "seconds")},
-             "counts":counts, "preview":preview}}
+             "counts":counts, "preview":preview, "diagnostics":context.get("diagnostics", []),
+             "analysis_failures":sum(bool((t.get('analysis', {}).get('evidence') or {}).get('analysis_error')) for t in candidates)
+                if candidates else context.get('analysis_failures', 0),
+             "error":context.get("error"), "completion":context.get("completion"),
+             "usage_pending":context.get('usage_pending'), "sources":source_coverage(row)}}
+
+
+def source_coverage(row):
+    from backend.modules.music.agent import capabilities, diagnostics
+    ctx = row["context"]
+    attempted = []
+    for signature in ctx.get("attempted_tools", []):
+        try:
+            name, arguments = json.loads(signature)
+            if isinstance(arguments, dict) and name in capabilities.OPERATIONS and name != "get_playlist_tracks":
+                attempted.append(arguments.get("provider"))
+        except (ValueError, TypeError):
+            continue
+    reason = ("目标已满足，未继续检索" if row["status"] == "finished" else
+              "搜索次数已用完" if ctx.get("budget", {}).get("search_rounds", 0) >= ctx["limits"].get("search_rounds", 5) else
+              "任务已结束，尚未检索" if row["status"] not in {"pending", "running"} else "等待检索")
+    return [p | {"label":diagnostics.PROVIDERS[p["provider"]], "attempts":attempted.count(p["provider"]),
+                 "message":"已检索" if p["provider"] in attempted else reason}
+            for p in capabilities.public(ctx["limits"].get("sources", []))]

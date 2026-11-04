@@ -1,4 +1,5 @@
 import json
+import time
 from fastapi import APIRouter, Header, HTTPException, Request, Query
 from backend.modules.accounts import service as accounts
 from backend.modules.music import library
@@ -231,9 +232,30 @@ def restore_profile(payload:models.RestoreProfile):
     return profile_control(payload,'restore')
 
 @router.get('/feedback')
-def list_feedback():
+def list_feedback(track_keys: str = Query(default='', max_length=3300)):
     uid=accounts.current().id
     with library.database() as cursor:
+        if track_keys:
+            import re
+            from backend.modules.music.preferences import identity
+            keys=list(dict.fromkeys(track_keys.split(',')))
+            if len(keys)>50 or any(not re.fullmatch('[a-f0-9]{64}',key) for key in keys):
+                raise HTTPException(422,'最多查询50首有效歌曲的反馈')
+            cursor.execute('SELECT track_key,recording_key,work_key FROM music_discovery_identities WHERE user_id=%s AND track_key IN ('+','.join(['%s']*len(keys))+')',(uid,*keys))
+            identities={r['track_key']:r for r in cursor.fetchall()}
+            cursor.execute("SELECT scope,target_key FROM music_discovery_feedback WHERE user_id=%s AND reason='dislike' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>%s)",(uid,time.time()))
+            targets={(r['scope'],r['target_key']) for r in cursor.fetchall()}
+            catalog=identity.catalog(cursor,uid)
+            states=[]
+            for key in keys:
+                scopes=[]
+                if key in identities:
+                    if any(('recording',alias) in targets for alias in catalog.aliases(identities[key]['recording_key'])):
+                        scopes.append('recording')
+                    if ('work',identities[key]['work_key']) in targets:
+                        scopes.append('work')
+                states.append({'track_key':key,'disliked':bool(scopes),'scopes':scopes})
+            return {'track_states':states}
         cursor.execute('''SELECT f.*,i.track_key,i.canonical FROM music_discovery_feedback f JOIN music_discovery_identities i
             ON i.user_id=f.user_id AND ((f.scope='recording' AND i.recording_key=f.target_key) OR (f.scope='work' AND i.work_key=f.target_key))
             WHERE f.user_id=%s AND f.revoked_at IS NULL ORDER BY f.updated_at DESC LIMIT 500''',(uid,))
@@ -255,4 +277,7 @@ def feedback(payload:models.Feedback):
 
 @router.delete('/feedback')
 def revoke(payload:models.Feedback):
-    with library.database() as cursor: return store.feedback(cursor,accounts.current().id,payload,True)
+    with library.database() as cursor:
+        result=store.feedback(cursor,accounts.current().id,payload,True)
+    profile_runtime.wake()
+    return result

@@ -328,9 +328,9 @@ class AgentIntegrationTests(unittest.TestCase):
             return {'ok': True}
         with patch.object(service, 'execute_scoped', side_effect=request):
             with self.assertRaises(budget.BudgetExceeded) as raised:
-                service.execute(token, 'get_track_features', {'keys': []})
+                service.execute(token, 'get_track_features', {'keys': ['candidate']})
             self.assertEqual(raised.exception.resource, 'network_reserve')
-            self.assertEqual(service.execute(token, 'validate_tracks', {'keys': []}), {'ok': True})
+            self.assertEqual(service.execute(token, 'validate_tracks', {'keys': ['candidate']}), {'ok': True})
         self.assertEqual(service.current_run(row['run_id'])['context']['budget']['network_requests'], 226)
 
     def test_network_limit_snapshot_and_legacy_default(self):
@@ -848,7 +848,7 @@ class AgentIntegrationTests(unittest.TestCase):
             {'role':'user','content':'{"lyrics":"歌词"}'}]} for i in range(3)]
         with patch.object(model, 'complete', return_value={'content':'{"fabricated":{}}'}) as request:
             with self.assertRaisesRegex(model.ModelFault, '编造'):
-                features._semantic('unused', jobs)
+                list(features._semantic('unused', jobs))
         self.assertEqual(request.call_count, 1)
 
     def test_duplicate_tool_arguments_ignore_json_key_order(self):
@@ -941,8 +941,8 @@ class AgentIntegrationTests(unittest.TestCase):
             barrier.wait(timeout=2)
             return {'text':'[00:01]与你相爱的每一天', 'source':'test', 'document_complete':True, 'instrumental':None}
         def semantic(run_id, jobs):
-            return {j['key']:{'vocal_role':'lead', 'language':'中文', 'themes':['甜蜜'], 'moods':['浪漫'],
-                'scene_scores':{'情歌':.9}, 'confidence':.9} for j in jobs}
+            return iter([({j['key']:{'vocal_role':'lead', 'language':'中文', 'themes':['甜蜜'], 'moods':['浪漫'],
+                'scene_scores':{'情歌':.9}, 'confidence':.9} for j in jobs}, {})])
         with patch.object(features.platforms, 'track_lyrics', side_effect=lyrics), \
              patch.object(features, '_semantic', side_effect=semantic) as semantic_call:
             response = service.execute(auth.issue(row), 'get_track_features', {'keys':[t['key'] for t in tracks]})
@@ -1143,10 +1143,13 @@ class AgentIntegrationTests(unittest.TestCase):
             check()
             seen.append(path)
             return {'duration':180, 'signature':'full', 'tempo':80, 'energy':.1, 'variation':.1, 'rhythm_stability':.9}
+        def resolve(track, options, **kwargs):
+            kwargs['validate_source']('https://audio.test/full', {}, 'test')
+            return 'https://audio.test/full', {}, 'test'
         with work.task(row), \
              patch.object(features.platforms, 'track_lyrics', return_value={'text':'纯音乐', 'instrumental':True,
                  'source':'test', 'document_complete':True}), patch.object(features, 'audio_features', side_effect=audio), \
-             patch.object(validation.music, 'resolve', return_value=('https://audio.test/full', {}, 'test')), \
+             patch.object(validation.music, 'resolve', side_effect=resolve), \
              patch.object(validation.network, 'public_get', return_value=AudioResponse()) as download, \
              patch.object(validation.music, 'parse_url', return_value=SimpleNamespace(model_dump=lambda:track)), \
              patch.object(work, 'probe', return_value={'duration':180}), \
@@ -1237,7 +1240,8 @@ class AgentIntegrationTests(unittest.TestCase):
             row = store.update(cursor,row,context=row["context"] | {"personal_searched":True,
                 "coverage":{"personal_total":2,"personal_checked_until":1},"candidates":[track]})
         token = auth.issue(row)
-        with patch.object(service.platforms,"search_playlists",return_value={"playlists":[]}) as online:
+        with patch.object(service.platforms,"search_playlists",return_value={"playlists":[]}) as online, \
+             patch.object(service.music, '_search', return_value=[]):
             for context in [row["context"], row["context"] | {"candidates":[track | {
                 "analysis":{"features":{}},"validation":{"identity":False}}]}]:
                 with library.database() as cursor:
@@ -1404,8 +1408,10 @@ class AgentIntegrationTests(unittest.TestCase):
         self.assertEqual(evaluated, ['EXO', 'BIGBANG', 'EXO', 'BIGBANG'])
         self.assertEqual(finished['result']['tracks'][0]['title'], 'EXO1')
         match = finished['result']['tracks'][0]['match']
-        self.assertEqual(match['score'], 87.2)
-        self.assertEqual(match['breakdown']['artist'], 20)
+        self.assertEqual(match['score'], 90.83)
+        self.assertEqual(match['scoring_version'], 'scene-profile-v1')
+        self.assertEqual(match['preference_weight'], 0)
+        self.assertEqual(match['breakdown']['request'], 90.83)
         self.assertEqual(match['matched_artists'], ['EXO'])
         self.assertEqual([a['evaluated_count'] for a in finished['result']['coverage']['artists']], [2, 2])
         rejected = next(t for t in finished['result']['rejected'] if t['title'] == 'EXO0')

@@ -97,13 +97,13 @@ export async function refreshLibrary() {
   }
 }
 export function isLiked(track: MusicTrack) { return likedKeys.value.has(trackKey(track)) }
-export async function toggleFavorite(track: MusicTrack) {
+export async function toggleFavorite(track: MusicTrack, context = 'general') {
   const key = trackKey(track)
   if (favoriteBusy.has(key)) return
   favoriteBusy.add(key)
   const liked = !isLiked(track)
   try {
-    await api('/api/library/favorites', jsonRequest('PUT', { track: trackPayload(track), liked }))
+    await api('/api/library/favorites', jsonRequest('PUT', { track: trackPayload(track), liked, context }))
     if (liked) likedKeys.value.add(key)
     else likedKeys.value.delete(key)
     await refreshLibrary()

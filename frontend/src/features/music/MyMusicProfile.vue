@@ -10,7 +10,7 @@ const versions = ref<Version[]>([]), before = ref<number | null>(null)
 const draft = ref({ dimension: 'language', value: '', scope: 'long_term', context: 'general', preference: .75 })
 const dimensions: Record<string, string> = { language: '语言', artist: '歌手', vocal_role: '人声', moods: '情绪', themes: '主题', tempo: '节奏', energy: '能量', style: '风格', instrument: '乐器' }
 const scopes: Record<string, string> = { long_term: '长期偏好', recent: '近期兴趣', context: '场景偏好' }
-const contexts: Record<string, string> = { general: '通用', focus: '专注', commute: '通勤', exercise: '运动', sleep: '睡前' }
+const contexts: Record<string, string> = { general: '通用', focus: '专注', commute: '通勤', exercise: '运动', sleep: '睡前', work: '工作', game: '游戏', relax: '放松', love: '情歌', inspire: '励志' }
 const sources: Record<string, string> = { agent: '自动评估', user: '用户确认', reset: '清除推断', restore: '历史恢复' }
 watch(() => draft.value.scope, scope => { if (scope === 'context' && draft.value.context === 'general') draft.value.context = 'focus' })
 function itemValue(item: Item) { return item.dimension === 'vocal_role' ? ({ lead: '主要人声', background: '少量人声', instrumental: '纯音乐' }[item.value] || item.value) : item.value }

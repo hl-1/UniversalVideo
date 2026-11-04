@@ -7,7 +7,8 @@ import { ListeningCoverage } from './listeningCoverage'
 let pending: Array<Record<string, unknown>> = []
 let owner = ''
 let sending = false
-export type ListeningContext = 'general' | 'focus' | 'commute' | 'exercise' | 'sleep'
+export type { MusicContext as ListeningContext } from './musicFeedback'
+import type { MusicContext as ListeningContext } from './musicFeedback'
 let listeningContext: ListeningContext = 'general'
 window.addEventListener('videodream-session-cleared', () => { listeningContext = 'general'; session = null; pending = []; owner = '' })
 export function selectListeningContext(value: ListeningContext) { listeningContext = value }

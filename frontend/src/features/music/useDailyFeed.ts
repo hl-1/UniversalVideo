@@ -2,6 +2,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Ref } from
 import { api, jsonRequest } from '../../shared/api/client'
 import { changeNotice, feedNotice, type DailyFeed } from './dailyFeed'
 import { expose } from './discoveryEvents'
+import { setMusicFeedback } from './musicFeedback'
 import type { MusicTrack } from './musicLibrary'
 export function useDailyFeed() {
   const feed = ref<DailyFeed | null>(null), busy = ref(false), feedbackBusy = ref(false), loading = ref(true), error = ref(''), operationNotice = ref('')
@@ -37,8 +38,8 @@ export function useDailyFeed() {
     if (busy.value || feedbackBusy.value || disposed) return null
     feedbackBusy.value = true; ++request; error.value = ''; operationNotice.value = ''
     try {
-      const result = await api<{ notice: string; feed: DailyFeed }>('/api/music/discovery/feedback', jsonRequest('PUT', { track_key: track.key, reason, scope }))
-      if (!disposed) accept(result.feed)
+      const result = await setMusicFeedback(track, reason, scope)
+      if (!disposed && result.feed) accept(result.feed)
       return result
     } finally { feedbackBusy.value = false }
   }

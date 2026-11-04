@@ -10,35 +10,7 @@ from backend.modules.music.agent import store as runs
 from backend.modules.music.agent.models import POLICY_VERSION
 from . import identity, policy
 from .models import Settings
-
-
-def decoded(value):
-    return json.loads(value) if isinstance(value, str) else value
-
-
-def lock_user(cursor, uid):
-    cursor.execute('SELECT id FROM users WHERE id=%s FOR UPDATE', (uid,))
-
-
-def profile(cursor, uid):
-    now = time.time()
-    cursor.execute('''INSERT IGNORE INTO music_discovery_profiles
-        (user_id,profile_version,settings,long_term,short_term,created_at,updated_at)
-        VALUES (%s,%s,%s,'{}','{}',%s,%s)''', (uid,policy.VERSION,runs.encode(Settings().model_dump()),now,now))
-    cursor.execute('SELECT * FROM music_discovery_profiles WHERE user_id=%s', (uid,))
-    row = cursor.fetchone()
-    row = row | {k:decoded(row[k]) for k in ('settings','long_term','short_term')}
-    row['settings'] = Settings().model_dump() | row['settings']
-    row['agent_state'] = decoded(row.get('agent_state')) or {'schema_version': 1, 'items': [], 'hypotheses': [], 'summary': ''}
-    return row
-
-
-def invalidate(cursor, uid, evidence=True, control=False):
-    profile(cursor, uid)
-    cursor.execute('''UPDATE music_discovery_profiles SET revision=revision+1,
-        evidence_revision=evidence_revision+%s,control_revision=control_revision+%s,
-        next_review_at=COALESCE(next_review_at,%s),updated_at=%s WHERE user_id=%s''',
-        (int(evidence),int(control),time.time(),time.time(),uid))
+from backend.modules.music.preferences.store import decoded, lock_user, profile, invalidate, blocked, feedback, library_signal
 
 
 def get_batch(cursor, batch_id, uid):
@@ -47,16 +19,6 @@ def get_batch(cursor, batch_id, uid):
     if not row:
         raise HTTPException(404,'今日推荐批次不存在')
     return row
-
-
-def blocked(cursor, uid, recording, work, now=None, identities=None):
-    now = now or time.time()
-    recordings = (identities or identity.catalog(cursor,uid)).aliases(recording)
-    cursor.execute('''SELECT 1 FROM music_discovery_feedback WHERE user_id=%s AND revoked_at IS NULL
-        AND (expires_at IS NULL OR expires_at>%s)
-        AND ((scope='recording' AND target_key IN ('''+','.join(['%s']*len(recordings))+'''))
-        OR (scope='work' AND target_key=%s)) LIMIT 1''', (uid,now,*recordings,work))
-    return bool(cursor.fetchone())
 
 
 def excluded(cursor, uid, ident, batch_id=None, replay=False, identities=None):
@@ -177,31 +139,6 @@ def public(cursor, batch):
         'remaining_batches':None, 'budget':row['context'].get('budget',{})}
 
 
-def feedback(cursor, uid, payload, revoke=False):
-    lock_user(cursor,uid)
-    cursor.execute('SELECT * FROM music_discovery_identities WHERE user_id=%s AND track_key=%s',(uid,payload.track_key))
-    ident=cursor.fetchone()
-    if not ident:
-        raise HTTPException(404,'歌曲身份不存在')
-    scope='work' if payload.scope=='work' and ident['work_key'] else 'recording'
-    target=ident[scope+'_key']
-    now=time.time()
-    expiry=now+90*86400 if payload.reason=='fatigue' else policy.day_end(now) if payload.reason=='today' else None
-    event=str(uuid.uuid4())
-    cursor.execute('''INSERT INTO music_discovery_feedback
-        (user_id,scope,target_key,reason,note,expires_at,revoked_at,source_event_id,created_at,updated_at)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE note=VALUES(note),
-        expires_at=VALUES(expires_at),revoked_at=VALUES(revoked_at),source_event_id=VALUES(source_event_id),
-        revision=revision+1,updated_at=VALUES(updated_at)''',
-        (uid,scope,target,payload.reason,payload.note,expiry,now if revoke else None,event,now,now))
-    cursor.execute('''INSERT INTO music_discovery_events
-        (user_id,event_id,track_key,event_type,origin,payload,occurred_at,received_at)
-        VALUES (%s,%s,%s,%s,'server',%s,%s,%s)''',
-        (uid,event,payload.track_key,'feedback_revoke' if revoke else 'feedback_set',runs.encode(payload.model_dump()),now,now))
-    invalidate(cursor,uid,control=True)
-    return {'scope':scope,'target_key':target,'notice':'作品关系未知，仅作用于已确认录音' if scope!=payload.scope else ''}
-
-
 def ingest(cursor, uid, events):
     lock_user(cursor,uid)
     accepted=0
@@ -285,17 +222,6 @@ def ingest(cursor, uid, events):
             if completed(data) or replay and event.active or event.terminal_reason=='user_next' and event.listened_ms<15000:
                 invalidate(cursor,uid)
     return {'accepted':accepted}
-
-
-def library_signal(cursor, uid, track, kind, result=None):
-    """Called inside the initiating library transaction, never for bulk imports."""
-    ident=identity.ensure(cursor,uid,track.model_dump())
-    now=time.time()
-    cursor.execute('''INSERT INTO music_discovery_events
-        (user_id,event_id,track_key,event_type,origin,payload,occurred_at,received_at)
-        VALUES (%s,%s,%s,%s,'server',%s,%s,%s)''',
-        (uid,str(uuid.uuid4()),ident['track_key'],kind,runs.encode({'result':result}),now,now))
-    invalidate(cursor,uid)
 
 
 def cleanup(cursor, uid):

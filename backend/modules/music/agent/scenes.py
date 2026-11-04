@@ -19,10 +19,15 @@ def normalize_scene(value):
     return value
 
 
-def infer_scene(need):
+def scene_matches(need):
     # Never turn a negated theme (e.g. 不要爱情) into a positive scene.
     import re
     positive = re.sub(r"(?:不要|排除|不想|不听)[^，,。；;]*", "", need).casefold()
     matches = [scene for scene in SCENES if any(
         term.casefold() in positive for term in (scene, *ALIASES.get(scene, [])))]
+    return matches
+
+
+def infer_scene(need):
+    matches = scene_matches(need)
     return matches[0] if len(matches) == 1 else None

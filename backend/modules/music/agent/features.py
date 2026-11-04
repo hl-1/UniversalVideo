@@ -6,42 +6,42 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import requests
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, ValidationError
 
 from backend.modules.music.lyric_lookup import classify_lines
-from backend.modules.music.agent.models import normalize_scene
+from backend.modules.music.agent.models import normalize_scene, normalize_language
 from backend.modules.music.agent.scenes import SCENES
-from backend.modules.music.agent.faults import ModelFault
+from backend.modules.music.agent.faults import ModelFault, ModelOutputError
 from backend.modules.accounts import service as accounts
 from backend.modules.music import library
 from backend.infrastructure.audio import probe_audio
-from backend.modules.music.agent import model, platforms, store, validation, work
+from backend.modules.music.agent import diagnostics, model, platforms, store, validation, work
 from backend.infrastructure.runtime import executable_name
 
 
-ANALYZER_VERSION = "lyrics-librosa-v2"
+ANALYZER_VERSION = "lyrics-librosa-v3"
+SceneName = Literal['工作', '专注', '睡眠', '游戏', '运动', '放松', '情歌', '励志']
+SceneScore = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 class SemanticFeatures(BaseModel):
     model_config = ConfigDict(extra="forbid")
     vocal_role: Literal["lead", "background", "unknown"] = "unknown"
     language: str | None = Field(default=None, max_length=40)
+
+    @field_validator('language')
+    @classmethod
+    def canonical_language(cls, value):
+        return normalize_language(value) if value else None
     themes: list[str] = Field(default_factory=list, max_length=12)
     moods: list[str] = Field(default_factory=list, max_length=12)
-    scene_scores: dict[str, float] = Field(default_factory=dict, max_length=8)
+    scene_scores: dict[SceneName, SceneScore] = Field(default_factory=dict, max_length=8)
 
-    @field_validator("scene_scores")
-    @classmethod
-    def valid_scores(cls, values):
-        if any(k not in SCENES or not 0 <= v <= 1 for k, v in values.items()):
-            raise ValueError("Unsupported scene or score")
-        return values
-
-    confidence: float = Field(default=0, ge=0, le=1)
+    confidence: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
 
 
 def base_input(track):
@@ -175,7 +175,10 @@ def _analyze(run_id, track, charge, allow_network, need_audio=False, check=None)
                 "Do not infer lead vocals from credits, short repeated samples, titles or artist names. "
                 "Use the primary sung language; ignore translations and background samples; uncertain mixed language is 多语言. "
                 "Use scene score anchors 0 unrelated, .25 weak, .5 moderate, .75 strong, 1 very strong; omit unsupported scores. "
-                ". Use Chinese names for themes and moods (失恋,甜蜜,思念,励志 etc), and 中文/英文/日文/韩文 for language. Unknown language null, unknown vocal_role unknown, unknown arrays empty, unsupported scene_scores empty. Scores 0..1. Do not infer audio energy or full-song properties. Return only JSON: "+store.encode(SemanticFeatures.model_json_schema())},
+                "Themes such as 失恋/思念/甜蜜 belong ONLY in themes, NEVER as scene_scores keys. "
+                'Example: {"themes":["失恋","思念"],"scene_scores":{"情歌":0.8,"放松":0.5}}. '
+                "Only the eight listed scenes are valid keys; omit scenes without evidence, all scores finite 0..1. "
+                "Use Chinese names for themes/moods and 中文/英文/日文/韩文 for language. Unknown language null, vocal_role unknown, arrays empty. Do not infer audio energy or full-song properties. Return only JSON: "+store.encode(SemanticFeatures.model_json_schema())},
                 {"role": "user", "content": store.encode({"title": track["title"], "artist": track["artist"], "lyrics": cleaned})}]
             semantic = yield {"key": track["key"], "messages": messages}
             features.update({k: semantic[k] for k in ("vocal_role", "language", "themes", "moods", "scene_scores")})
@@ -230,71 +233,134 @@ def _analyze(run_id, track, charge, allow_network, need_audio=False, check=None)
     return {"features": features, "evidence": evidence, "checked_at": now, "cached": False}
 
 
-def _semantic(run_id, jobs):
+def _semantic_messages(jobs):
     if len(jobs) == 1:
-        job = jobs[0]
-        value = model.structured(run_id, job["messages"],
-            lambda data: SemanticFeatures.model_validate(data).model_dump(), max_output=8000)
-        return {job["key"]: value}
-    keys = {job["key"] for job in jobs}
-    messages = [jobs[0]["messages"][0] | {"content": jobs[0]["messages"][0]["content"] +
+        return jobs[0]["messages"]
+    return [jobs[0]["messages"][0] | {"content": jobs[0]["messages"][0]["content"] +
         " Analyze each song independently. Return JSON object with exactly these candidate keys and a feature object for each key."},
-        {"role": "user", "content": store.encode({job["key"]: model.json_value(job["messages"][1]["content"]) for job in jobs})}]
-    def validate(data):
-        if not isinstance(data, dict):
-            raise ValueError("Batch must be an object")
-        if set(data) - keys:
-            raise ModelFault("模型编造了候选标识，已立即停止调用")
-        if set(data) != keys:
-            raise ValueError("Batch is missing candidates")
-        return {key: SemanticFeatures.model_validate(data[key]).model_dump() for key in keys}
-    return model.structured(run_id, messages, validate, max_output=8000)
+        {"role":"user", "content":store.encode({job["key"]:model.json_value(job["messages"][1]["content"]) for job in jobs})}]
 
 
-def analyze_many(run_id, tracks, charge, allow_network, need_audio=False, check=None):
+def _semantic(run_id, jobs):
+    """Yield valid songs before repairing only invalid songs, once per batch."""
+    original = _semantic_messages(jobs)
+    signature = hashlib.sha256(store.encode(original).encode()).hexdigest()
+    remaining, issues = jobs, {}
+    for attempt in range(2):
+        correction_unavailable = False
+        messages = _semantic_messages(remaining)
+        if attempt:
+            messages += [{"role":"user", "content":"修正以下字段；失恋/思念等主题只能放 themes，scene_scores 仅允许八个场景和 0～1 分数。保留证据，只返回指定 JSON："+store.encode(issues)}]
+        keys = {job['key'] for job in remaining}
+        def validate(data):
+            if not isinstance(data, dict):
+                raise ValueError('Expected object')
+            values = {remaining[0]['key']:data} if len(remaining) == 1 else data
+            if set(values)-keys:
+                raise ModelFault('模型编造了候选标识，已立即停止调用')
+            good, bad = {}, {}
+            for key in keys:
+                if key not in values:
+                    bad[key] = [{'field':'response', 'type':'missing', 'message':'缺少该歌曲的分析对象'}]
+                    continue
+                try:
+                    good[key] = SemanticFeatures.model_validate(values[key]).model_dump()
+                except (ValidationError, ValueError, TypeError) as exc:
+                    bad[key] = model.validation_issues(exc)
+            return good, bad
+        try:
+            good, issues = model.structured(run_id, messages, validate, max_output=min(8000,1600*len(remaining)),
+                attempts=1, correction=bool(attempt), signature=signature)
+        except ModelOutputError as exc:
+            good = {}
+            supplied = exc.public_error['details'].get('issues')
+            correction_unavailable = bool(attempt and not supplied)
+            issues = {job['key']:supplied or issues.get(job['key']) or [
+                {'field':'response', 'type':'correction_limit', 'message':'模型格式纠错次数已用完'}] for job in remaining}
+        # Let the caller finish and persist successes before making another paid request.
+        if good:
+            yield good, {}
+        failed = [job for job in remaining if job['key'] in issues]
+        errors = {}
+        for job in failed:
+            error = model.output_error(issues[job['key']], corrected=bool(attempt and not correction_unavailable))
+            if correction_unavailable:
+                error = ModelOutputError(str(error)+'；本任务纠错额度已用完，已跳过该歌曲',
+                    details=error.public_error['details'] | {'correction_skipped':True})
+            errors[job['key']] = error.public_error
+            diagnostics.emit('semantic', 'rejected', run_id=run_id, error=error,
+                             song=job.get('song'), message=str(error))
+        if not failed:
+            return
+        if attempt:
+            yield {}, errors
+        remaining = failed
+
+
+def analyze_many(run_id, tracks, charge, allow_network, need_audio=False, check=None, on_result=None):
     pending, ready = [], []
+    def record(track, value):
+        if check:
+            check()
+        if on_result:
+            on_result(track, value)
+        ready.append((track, value))
     def prepare(track):
         generator = _analyze(run_id, track, charge, allow_network, need_audio, check)
-        try:
-            job = next(generator)
-            return generator, job, None
-        except StopIteration as done:
-            return generator, None, done.value
-    # Copy every security/budget ContextVar into each I/O worker.
-    for track, (generator, job, value) in work.parallel(tracks, prepare, 3, check):
-        if job is not None:
-            pending.append((track, generator, job))
-        else:
-            ready.append((track, value))
-    # Completion order is deliberately independent; model inputs retain stable order.
-    order = {t["key"]: i for i, t in enumerate(tracks)}
-    pending.sort(key=lambda item: order[item[0]["key"]])
-    # Bound aggregate input, isolate long lyrics, and never truncate evidence here.
-    while pending:
-        batch = []
-        tokens = 0
-        while pending and len(batch) < 5:
-            cost = model.input_tokens(pending[0][2]["messages"])
-            if batch and tokens + cost > 15000:
-                break
-            item = pending.pop(0)
-            batch.append(item)
-            tokens += cost
-            if cost > 15000:
-                break
-        with work.timing("semantic"):
-            values = _semantic(run_id, [item[2] for item in batch])
-        def finish(item):
-            track, generator, job = item
-            if check:
-                check()
+        with diagnostics.song(track):
             try:
-                generator.send(values[job["key"]])
-                raise AssertionError("Analyzer yielded twice")
+                job = next(generator)
+                job['song'] = diagnostics.current_song.get()
+                return generator, job, None
             except StopIteration as done:
-                return done.value
-        for (track, _, _), value in work.parallel(batch, finish, 2, check):
-            ready.append((track, value))
+                diagnostics.emit("features", "succeeded", cache_hit=done.value.get("cached", False))
+                return generator, None, done.value
+    order = {t["key"]: i for i, t in enumerate(tracks)}
+    try:
+        for track, (generator, job, value) in work.parallel(tracks, prepare, 3, check):
+            if job is not None:
+                pending.append((track, generator, job))
+            else:
+                record(track, value)
+        pending.sort(key=lambda item: order[item[0]["key"]])
+        while pending:
+            batch, tokens = [], 0
+            while pending and len(batch) < 5:
+                cost = model.input_tokens(pending[0][2]["messages"])
+                if batch and tokens + cost > 15000:
+                    break
+                batch.append(pending.pop(0))
+                tokens += cost
+                if cost > 15000:
+                    break
+            with work.timing("semantic"):
+                for values, errors in _semantic(run_id, [item[2] for item in batch]):
+                    for track, generator, job in batch:
+                        if job['key'] in errors:
+                            generator.close()
+                            # Task-local failure marker, never a normal feature cache entry.
+                            record(track, {'features':{}, 'evidence':{'analysis_error':errors[job['key']]},
+                                           'checked_at':time.time(), 'cached':False})
+                    def finish(item):
+                        track, generator, job = item
+                        if check:
+                            check()
+                        with diagnostics.song(track):
+                            try:
+                                generator.send(values[job['key']])
+                                raise AssertionError('Analyzer yielded twice')
+                            except StopIteration as done:
+                                record(track, done.value)
+                                diagnostics.emit('features', 'succeeded', provider=track.get('provider'))
+                    # Batch model requests and two audio workers remain in place.
+                    for _ in work.parallel([item for item in batch if item[2]['key'] in values], finish, 2, check):
+                        pass
+    finally:
+        # Also release lyric generators on policy failure/cancellation.
+        for _, generator, _ in pending:
+            generator.close()
+        for _, generator, _ in locals().get('batch', []):
+            generator.close()
     return sorted(ready, key=lambda item: order[item[0]["key"]])
 
 
@@ -322,8 +388,18 @@ def prefetch_lyrics(track, charge, check):
 
 
 def metadata_excluded(track, parsed):
+    return bool(metadata_rejection(track, parsed))
+
+
+def metadata_rejection(track, parsed):
     identity = (track["title"]+" "+track["artist"]).casefold()
-    return any(term.casefold() in identity for term in parsed["exclusions"])
+    if any(term.casefold() in identity for term in parsed['exclusions']):
+        return '命中歌曲或歌手排除项'
+    preview = r'(?:试听(?:版|片段)?|片段(?:版)?|预览(?:版)?|preview|snippet|short[ -]?clip)'
+    if parsed.get('full_playback_required') and re.search(
+            r'(?:[（(\[【]\s*'+preview+r'\s*[)）\]】]|(?:^|\s)'+preview+r'\s*$)',track['title'], re.I):
+        return '歌曲标注为试听或片段版本，不满足完整歌曲要求'
+    return None
 
 
 def analyze(run_id, track, charge, allow_network, need_audio=False, check=None):
@@ -352,10 +428,15 @@ def matched_artists(track, preferred):
     return list(dict.fromkeys(a for a in preferred if artist_identity(a) in identities))
 
 
-def match(track, parsed):
-    parsed = parsed | {"scene": normalize_scene(parsed["scene"])}
+def match(track, parsed, preferences=None):
+    parsed = parsed | {"scene": normalize_scene(parsed["scene"]) if parsed.get("scene") else None}
     data = track.get("analysis") or {}
     f, evidence = data.get("features") or {}, (data.get("evidence") or {}).get("fields") or {}
+    failure = (data.get('evidence') or {}).get('analysis_error')
+    if failure:
+        return {'qualified':False, 'reasons':[failure['message']], 'score':None,
+                'scoring_version':'scene-score-v2', 'breakdown':{}, 'base_score':None,
+                'base_weight':1, 'matched_artists':[]}
     reasons = []
     def proven(field):
         return f.get(field) is not None and evidence.get(field, {}).get("confidence", 0)>=.7
@@ -365,14 +446,11 @@ def match(track, parsed):
         if not proven("vocals"):
             reasons.append("人声与语言特征未知")
         elif f.get("vocals") is not False:
-            aliases = {"中文": {"中文", "汉语", "Chinese", "zh", "Mandarin", "Cantonese", "粤语"},
-                       "英文": {"英文", "英语", "English", "en"}, "日文": {"日文", "日语", "Japanese", "ja"},
-                       "韩文": {"韩文", "韩语", "Korean", "ko"}}
-            allowed = {normalize.casefold() for lang in parsed["languages"] for normalize in aliases.get(lang, {lang})}
-            if not proven("language") or str(f.get("language", "")).casefold() not in allowed:
+            allowed = {normalize_language(lang) for lang in parsed['languages']}
+            if not proven("language") or normalize_language(f.get('language', '')) not in allowed:
                 reasons.append("未满足人声歌曲的语言条件")
-    if metadata_excluded(track, parsed):
-        reasons.append("命中歌曲或歌手排除项")
+    if rejection := metadata_rejection(track, parsed):
+        reasons.append(rejection)
     if parsed.get("excluded_themes") and f.get("vocals") is not False:
         if not proven("themes") or (data.get("evidence") or {}).get("lyrics", {}).get("coverage") != "full_document":
             reasons.append("排除主题的歌词证据不足")
@@ -387,9 +465,9 @@ def match(track, parsed):
     if not check.get("identity") or not check.get("playable") or (parsed["full_playback_required"] and not check.get("full")):
         reasons.append(check.get("reason") or "尚未通过播放校验")
     scene_score = scene_relevance(f, evidence, parsed)
-    if scene_score is None:
+    if scene_score is None and parsed["scene"] is not None:
         reasons.append("场景适配证据不足")
-    elif scene_score < .15:
+    elif scene_score is not None and scene_score < .15:
         reasons.append("曲目级证据与场景不匹配")
     if parsed["scene"] in {"情歌", "励志"} and not proven("scene_scores"):
         reasons.append("歌曲主题的语义证据不足")
@@ -403,16 +481,23 @@ def match(track, parsed):
     breakdown = {"scene": round((scene_score or 0)*60, 2), "vocals": 20 if lead else 0,
                  "language": language_bonus, "personal": 5 if track.get("source", {}).get("kind") == "personal" else 0}
     base_score = round(sum(breakdown.values()), 2) if scene_score is not None else None
+    if parsed['scene'] is None:
+        breakdown = {'requirements':100}
+        base_score = 100
     preferred = parsed.get("preferred_artists", [])
     matches = matched_artists(track, preferred)
     if preferred:
         # Qualification above and scene_relevance below are independent of preference.
         breakdown = {key: round(value * .8, 2) for key, value in breakdown.items()}
         breakdown["artist"] = 20 if matches else 0
-    return {"qualified": not reasons, "reasons": reasons,
+    result = {"qualified": not reasons, "reasons": reasons,
             "score": (round(base_score * .8 + breakdown["artist"], 2) if preferred else base_score) if base_score is not None else None,
             "scoring_version": "scene-score-v3" if preferred else "scene-score-v2", "breakdown": breakdown,
             "base_score": base_score, "base_weight": .8 if preferred else 1, "matched_artists": matches}
+    if preferences:
+        from backend.modules.music.preferences.service import rank_scene
+        return rank_scene(track, parsed, result, preferences)
+    return result
 
 
 def scene_relevance(f, evidence, parsed):

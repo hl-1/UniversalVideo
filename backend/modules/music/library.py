@@ -69,6 +69,16 @@ class TrackInput(BaseModel):
 class FavoriteRequest(BaseModel):
     track: TrackInput
     liked: bool
+    context: str = 'general'
+
+    @field_validator('context')
+    @classmethod
+    def valid_context(cls, value):
+        from typing import get_args
+        from backend.modules.music.preferences.models import ListeningContext
+        if value not in get_args(ListeningContext):
+            raise ValueError('不支持的听歌场景')
+        return value
 
 
 class DownloadStatusRequest(BaseModel):
@@ -517,7 +527,7 @@ def tracks(view: Literal["all", "favorites", "history", "downloads", "trials", "
 
 @router.put("/favorites")
 def favorite(payload: FavoriteRequest) -> dict:
-    from backend.modules.music.discovery import store as discovery
+    from backend.modules.music.preferences import store as discovery
     with database() as cursor:
         discovery.lock_user(cursor, accounts.owner_id())
         key = save_track(cursor, payload.track)
@@ -527,7 +537,7 @@ def favorite(payload: FavoriteRequest) -> dict:
             cursor.execute("DELETE FROM music_favorites WHERE track_id=%s", (key,))
         changed = cursor.rowcount == 1
         if changed:
-            discovery.library_signal(cursor, accounts.owner_id(), payload.track, "favorite_change", result={'liked':payload.liked})
+            discovery.library_signal(cursor, accounts.owner_id(), payload.track, "favorite_change", result={'liked':payload.liked, 'context':payload.context})
     return {"id": key, "liked": payload.liked}
 
 
@@ -589,7 +599,7 @@ def delete_playlist(key: str) -> dict:
 
 @router.post("/playlists/{key}/tracks")
 def add_to_playlist(key: str, payload: TrackInput, bulk_import: bool = False) -> dict:
-    from backend.modules.music.discovery import store as discovery
+    from backend.modules.music.preferences import store as discovery
     with database() as cursor:
         discovery.lock_user(cursor, accounts.owner_id())
         require_playlist(cursor, key)

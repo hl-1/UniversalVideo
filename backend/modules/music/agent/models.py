@@ -2,10 +2,18 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.modules.music.library import TrackInput
 from backend.modules.music.agent.scenes import SCENES, normalize_scene
+
+
+def normalize_language(value):
+    aliases = ({'中文', '汉语', 'chinese', 'zh', 'mandarin', 'cantonese', '粤语'},
+               {'英文', '英语', 'english', 'en'}, {'日文', '日语', 'japanese', 'ja'},
+               {'韩文', '韩语', 'korean', 'ko'})
+    text = str(value).strip()
+    return next((name for name, terms in zip(('中文','英文','日文','韩文'), aliases) if text.casefold() in terms), text)
 
 
 class Preferences(BaseModel):
@@ -24,6 +32,8 @@ class Preferences(BaseModel):
 
     vocals: Literal["allowed", "instrumental"] = "allowed"
     languages: list[str] = Field(default_factory=list, max_length=8)
+    genres: list[str] = Field(default_factory=list, max_length=10)
+    popularity: Literal['any', 'popular', 'niche'] = 'any'
     exclusions: list[str] = Field(default_factory=list, max_length=20)
     preferred_artists: list[str] = Field(default_factory=list, max_length=10)
     target_count: int = Field(default=20, ge=1, le=50)
@@ -33,12 +43,17 @@ class Preferences(BaseModel):
     goal: Literal["count", "duration"] = "count"
     full_playback_required: bool = True
 
-    @field_validator("languages", "exclusions", "preferred_artists")
+    @field_validator("languages", "genres", "exclusions", "preferred_artists")
     @classmethod
     def clean_terms(cls, values):
         if any(not isinstance(v, str) or len(v) > 100 for v in values):
             raise ValueError("偏好项不能超过 100 字")
         return list(dict.fromkeys(v.strip() for v in values if v.strip()))
+
+    @field_validator('languages')
+    @classmethod
+    def canonical_languages(cls, values):
+        return list(dict.fromkeys(normalize_language(value) for value in values))
 
 
 class CreateRun(BaseModel):
@@ -64,11 +79,13 @@ class CreateRun(BaseModel):
 
 
 class ParsedNeed(Preferences):
-    scene: str = Field(default="放松", max_length=80)
+    scene: str | None = Field(default=None, max_length=80)
 
     @field_validator("scene")
     @classmethod
     def canonical_scene(cls, value):
+        if value is None:
+            return None
         value = normalize_scene(value)
         if value not in SCENES:
             raise ValueError("模型返回了不支持的场景")
@@ -81,6 +98,26 @@ class ParsedNeed(Preferences):
     query: str = Field(default="", max_length=100)
     title: str = Field(default="我的场景歌单", min_length=1, max_length=80)
     clarification: str = Field(default="", max_length=300)
+
+    @model_validator(mode='after')
+    def separate_recall_preferences(self):
+        # Legacy/model outputs may put recall preferences in lyrical themes.
+        genres = {'流行':'流行', '流行乐':'流行', '流行音乐':'流行', 'pop':'流行',
+                  'j-pop':'流行', 'jpop':'流行', '摇滚':'摇滚', 'rock':'摇滚',
+                  '爵士':'爵士', 'jazz':'爵士', '电子':'电子', '民谣':'民谣', '古典':'古典'}
+        themes = []
+        for term in self.themes:
+            if term.casefold() in genres:
+                self.genres.append(genres[term.casefold()])
+            elif term in {'热门', '热歌', '热门歌曲', '人气'}:
+                if self.popularity == 'any': self.popularity = 'popular'
+            elif term in {'冷门', '小众'}:
+                if self.popularity == 'any': self.popularity = 'niche'
+            else:
+                themes.append(term)
+        self.themes = themes
+        self.genres = list(dict.fromkeys(genres.get(v.casefold(), v) for v in self.genres))[:10]
+        return self
 
 
 class ContinueRun(BaseModel):
@@ -140,10 +177,17 @@ class ResultMatch(BaseModel):
     reasons: list[str] = Field(default_factory=list, max_length=20)
     score: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     scoring_version: str = Field(default="legacy", max_length=40)
-    breakdown: dict[str, float] = Field(default_factory=dict, max_length=5)
+    breakdown: dict[str, float] = Field(default_factory=dict, max_length=8)
     base_score: float | None = Field(default=None, ge=0, le=100)
     base_weight: float = Field(default=1, ge=0, le=1)
     matched_artists: list[str] = Field(default_factory=list, max_length=10)
+    preference_weight: float = Field(default=0, ge=0, le=.2)
+    preference_score: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    profile_revision: int | None = Field(default=None, ge=0)
+    agent_revision: int | None = Field(default=None, ge=0)
+    control_revision: int | None = Field(default=None, ge=0)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=20)
+    context: str = Field(default='general', max_length=20)
 
 
 class ResultTrack(TrackInput):
