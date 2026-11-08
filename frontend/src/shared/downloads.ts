@@ -6,11 +6,11 @@ import { readApiError } from './api/client.ts'
 import { isAndroidApp } from './native/bridge.ts'
 import { saveWithAndroid, saveBlobWithAndroid } from './native/downloads.ts'
 
-export type DownloadProgress = { phase: 'preparing' | 'transferring' | 'closing'; bytes: number; total: number | null; speed: number; eta: number | null }
+export type DownloadProgress = { phase: 'preparing' | 'transferring' | 'closing'; bytes: number; total: number | null; speed: number; eta: number | null; video?: boolean; sourceBytes?: number; sourceTotal?: number | null; sourceSpeed?: number; percent?: number | null; message?: string }
 export type SaveResult = { status: 'saved' | 'handed_off'; bytes: number }
-export type SaveOptions = { handle?: FilePickerHandle | null; controller?: AbortController; fallbackUrl?: string; onProgress?: (progress: DownloadProgress) => void; track?: unknown; nativeTarget?: string }
-export type MediaRequest = { url: string; title?: string; format_id?: string; parse_record_id?: string; media_type?: 'video' | 'audio'; audio_format?: 'original' | 'm4a' | 'mp3'; destination?: 'device' | 'library'; compatibility?: boolean }
-export type DeliveryPlan = { download_id: string; mode: 'file' | 'relay' | 'direct' | 'task'; filename: string; url: string; fallback_url: string; task_id?: string; destination: 'device' | 'library' }
+export type SaveOptions = { handle?: FilePickerHandle | null; controller?: AbortController; fallbackUrl?: string; onProgress?: (progress: DownloadProgress) => void; track?: unknown; nativeTarget?: string; beforeClose?: (bytes: number) => Promise<void> }
+export type MediaRequest = { url: string; title?: string; format_id?: string; parse_record_id?: string; media_type?: 'video' | 'audio'; audio_format?: 'original' | 'm4a' | 'mp3'; destination?: 'device' | 'library'; compatibility?: boolean; stream_video?: boolean }
+export type DeliveryPlan = { download_id: string; mode: 'file' | 'relay' | 'direct' | 'task' | 'stream'; filename: string; url: string; fallback_url: string; state_url?: string | null; task_id?: string; destination: 'device' | 'library' }
 export const downloadNotice = ref('')
 export const activeDownloads = ref(new Map<string, { label: string; progress: string; detail?: DownloadProgress; cancel: () => void }>())
 let sessionRevision = 0
@@ -20,6 +20,14 @@ export function downloadFilename(name: string) {
 }
 
 export function progressText(progress: DownloadProgress) {
+  if (progress.video) {
+    if (progress.phase === 'preparing') return '正在获取所选画质并准备下载…'
+    if (progress.phase === 'closing') return '正在校验音视频并完成文件写入…'
+    const source = progress.sourceBytes === undefined ? '' : `已下载 ${(progress.sourceBytes / 1048576).toFixed(1)}${progress.sourceTotal ? ` / ${(progress.sourceTotal / 1048576).toFixed(1)}` : ''} MB · `
+    const rate = progress.sourceSpeed === undefined ? progress.speed : progress.sourceSpeed
+    const speed = rate < 0 ? '正在测量速度' : rate >= 1048576 ? `${(rate / 1048576).toFixed(1)} MB/s` : `${Math.round(rate / 1024)} KB/s`
+    return `${progress.message || '正在下载并保存'} · ${source}已写入 ${(progress.bytes / 1048576).toFixed(1)} MB · ${progress.sourceSpeed === undefined ? '写入' : '下载'} ${speed}`
+  }
   if (progress.phase === 'preparing') return '正在解析与准备…'
   if (progress.phase === 'closing') return '正在完成文件写入…'
   const size = `${(progress.bytes / 1048576).toFixed(1)}${progress.total ? ` / ${(progress.total / 1048576).toFixed(1)}` : ''} MB`
@@ -70,7 +78,7 @@ async function saveRemoteFileImpl(url: string, name: string, options: SaveOption
     bytes = written
     const speed = written / Math.max(.01, (performance.now() - started) / 1000)
     options.onProgress?.({ phase: 'transferring', bytes, total, speed, eta: total && speed ? (total - bytes) / speed : null })
-  }, () => options.onProgress?.({ phase: 'closing', bytes, total: null, speed: 0, eta: null }))
+  }, () => options.onProgress?.({ phase: 'closing', bytes, total: null, speed: 0, eta: null }), undefined, options.beforeClose)
   return { status: 'saved', bytes }
 }
 
@@ -165,18 +173,48 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
   const uid = options.track ? (await import('../features/accounts/auth')).account.value?.id : undefined
   const ext = request.media_type === 'audio' ? request.audio_format === 'original' ? 'm4a' : request.audio_format || 'm4a' : 'mp4'
   const id = `media-${Date.now()}-${Math.random()}`
+  const video = request.media_type !== 'audio' && request.destination !== 'library'
+  let sourceState: Record<string, string> | undefined
+  let latestProgress: DownloadProgress = { phase: 'preparing', bytes: 0, total: null, speed: 0, eta: null }
+  let compatibilityTask = false
   activeDownloads.value.set(id, { label: downloadFilename(`${request.title || 'download'}.${ext}`), progress: '正在选择保存位置…', cancel: () => controller.abort(new DOMException('下载已取消', 'AbortError')) })
   const onProgress: NonNullable<SaveOptions['onProgress']> = progress => {
+    latestProgress = progress
+    if (video) {
+      progress = { ...progress, video: true,
+        percent: progress.phase === 'transferring' && !compatibilityTask && progress.total ? Math.min(99, progress.bytes / progress.total * 100) : null }
+      if (sourceState) {
+        const bytes = Number(sourceState.source_bytes || 0), total = Number(sourceState.source_total || 0)
+        progress = { ...progress, sourceBytes: bytes, sourceTotal: total || null, sourceSpeed: Number(sourceState.source_speed ?? -1),
+          percent: total > 0 && bytes > 0 ? Math.min(99, bytes / total * 100) : null }
+      } else if (compatibilityTask && progress.phase === 'transferring') progress.message = '正在写入目标文件'
+    }
     const active = activeDownloads.value.get(id)
     if (active) { active.progress = progressText(progress); active.detail = progress }
     options.onProgress?.(progress)
   }
   const onTask = (task: any) => {
+    compatibilityTask = true
     const active = activeDownloads.value.get(id)
-    if (active && task.status !== 'finished') active.progress = `正在准备文件${Number.isFinite(task.progress) ? `：${Math.round(task.progress)}%` : '…'}`
+    if (active && task.status !== 'finished') {
+      const message = task.message || '正在准备文件…'
+      active.progress = `${message}${Number.isFinite(task.progress) ? `（${Math.round(task.progress)}%）` : ''}`
+      if (video) active.detail = { ...latestProgress, phase: 'transferring', video: true, percent: Number.isFinite(task.progress) ? Math.min(99, task.progress) : null, message }
+    }
     options.onTask?.(task)
   }
   let plan: DeliveryPlan | undefined
+  let monitor: AbortController | undefined
+  let monitoring: Promise<void> | undefined
+  const readState = async (signal: AbortSignal) => {
+    const response = await fetch(plan!.state_url!, { signal })
+    if (!response.ok) throw new Error(await readApiError(response))
+    const state = await response.json()
+    if (['failed', 'cancelled'].includes(state.status)) throw new Error(state.error || '音视频下载已失败或取消。')
+    sourceState = state
+    onProgress(latestProgress)
+    return state
+  }
   try {
     if (isAndroidApp() && request.destination !== 'library') {
       const result = await saveWithAndroid<SaveResult & { plan: DeliveryPlan }>('download.media', {
@@ -193,16 +231,36 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
     // Invoke the picker during the click, before source parsing or any request.
     const handle = request.destination === 'library' ? null : options.handle === undefined ? await chooseFile(`${request.title || 'download'}.${ext}`) : options.handle
     controller.signal.throwIfAborted()
-    plan = options.preparedPlan || await prepareMedia(request, controller, onProgress, onTask)
+    plan = options.preparedPlan || await prepareMedia({ ...request, stream_video: video && Boolean(handle) }, controller, onProgress, onTask)
     const active = activeDownloads.value.get(id)
     if (active) active.label = downloadFilename(plan.filename)
+    if (plan.mode === 'stream' && plan.state_url) {
+      monitor = new AbortController()
+      const signal = monitor.signal
+      monitoring = (async () => {
+        try {
+          while (!signal.aborted && !controller.signal.aborted) {
+            await readState(signal)
+            await new Promise<void>(resolve => {
+              const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+              const timer = setTimeout(done, 1000)
+              signal.addEventListener('abort', done, { once: true })
+            })
+          }
+        } catch (error) { if (!signal.aborted && !controller.signal.aborted) controller.abort(error) }
+      })()
+    }
     if (request.destination === 'library') {
       await deliveryComplete(plan.download_id, 'library_saved')
       if (revision === sessionRevision) downloadNotice.value = saveMessage({ status: 'library' })
       return { plan, status: 'library' as const, bytes: 0 }
     }
     let result: SaveResult
-    try { result = await saveRemoteFileImpl(plan.url, plan.filename, { ...options, controller, handle, onProgress, fallbackUrl: plan.fallback_url }) }
+    try { result = await saveRemoteFileImpl(plan.url, plan.filename, { ...options, controller, handle, onProgress, fallbackUrl: plan.fallback_url,
+      beforeClose: plan.mode === 'stream' ? async bytes => {
+        const state = await readState(controller.signal)
+        if (state.stream_status !== 'verified' || Number(state.transferred_bytes) !== bytes) throw new Error('音视频完整性尚未确认，文件未完成保存，请重试。')
+      } : options.beforeClose }) }
     catch (error) {
       if (controller.signal.aborted || request.compatibility || !handle || request.media_type !== 'audio' || plan.mode === 'task') throw error
       // Restart from byte zero after aborting the old writer; never append data
@@ -223,7 +281,7 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
     if (revision === sessionRevision) downloadNotice.value = error instanceof DOMException && error.name === 'AbortError' ? '下载已取消。' : error instanceof Error ? error.message : '保存状态未确认。'
     if (plan) void deliveryComplete(plan.download_id, controller.signal.aborted ? 'cancelled' : 'failed').catch(() => {})
     throw error
-  } finally { activeDownloads.value.delete(id) }
+  } finally { monitor?.abort(); await monitoring; activeDownloads.value.delete(id) }
 }
 
 export const saveMessage = (result: { status: string }) => result.status === 'saved' ? '已保存到你选择的位置。' : result.status === 'library' ? '已保存到云端资料库。' : '已交给浏览器下载，请在浏览器下载列表查看结果。'

@@ -106,6 +106,29 @@ test('a running task or save cannot submit another backend download', async t =>
   await download.startDownload()
 })
 
+test('video save card keeps source speed and merge status until local transfer begins', async t => {
+  const { context, download } = setup(t)
+  for (const message of ['正在下载视频 · 6.2 MiB/s · 90.0/1000.0 MiB · 剩余 147 秒', '下载完成，正在本地合并音视频']) {
+    context.task.value = null
+    const response = deferred<Response>()
+    globalThis.fetch = async input => {
+      if (String(input).endsWith('/plan')) return Response.json({ download_id: 'id', mode: 'task', task_id: 'source-task', destination: 'device', filename: '视频.mp4' })
+      if (String(input).startsWith('/api/tasks/')) return response.promise
+      return Response.json({ status: 'cancelled' })
+    }
+    const operation = download.startDownload()
+    await settle()
+    response.resolve(Response.json({ task_id: 'source-task', status: 'running', progress: 9, message }))
+    await settle()
+    assert.equal(download.saveProgress.value, message)
+    assert.equal(context.task.value?.progress, 9)
+    assert.equal(context.savingFile.value, true)
+    download.cancelSave()
+    await operation
+    assert.equal(context.savingFile.value, false)
+  }
+})
+
 test('manual save has one writer and becomes saved only after close', async t => {
   const { context, download, storage } = setup(t)
   const closing = deferred<void>()

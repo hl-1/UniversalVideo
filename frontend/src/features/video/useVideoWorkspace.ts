@@ -7,7 +7,7 @@ import { getRecentLinks } from './recentLinks'
 import { readRecordLocation, recordLocation, type MapView, type VideoTaskReference, type VideoView } from './videoHistory'
 import './video-history.css'
 import { downloadedPreviewUrl, monitorPreview, readPreviewStatusUrl, readPreviewUrl, selectPreviewFormat, waitForPreview, type PreviewStatus } from './videoPreview'
-import { matchRefreshedFormat, refreshDownloadFormats } from './videoFormats'
+import { downloadExtension, matchRefreshedFormat, refreshDownloadFormats, refreshBilibiliSelection } from './videoFormats'
 import { account } from '../accounts/auth'
 import { api } from '../../shared/api/client'
 import { mediaFailureMessage, probeMedia } from '../../shared/media'
@@ -29,6 +29,8 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
   const summaryTask = ref<SummaryTaskResult | null>(null)
   const mindMapTask = ref<MindMapTask | null>(null)
   const loadingParse = ref(false)
+  const loadingFormats = ref(false)
+  let formatRevision = 0
   const loadingDownload = ref(false)
   const loadingSummary = ref(false)
   const loadingMindMap = ref(false)
@@ -89,8 +91,12 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
   })
   let restoringRecord = false
   let formatsFresh = false
+  watch(() => [bilibili.bilibiliStatus.value.bound, bilibili.bilibiliStatus.value.connection_id], (value, previous) => {
+    if (value[0] !== previous[0] || value[1] !== previous[1]) void refreshBilibiliFormats()
+  })
   let viewSaveTimer: number | undefined
   let viewSaveQueue: Promise<void> = Promise.resolve()
+  let viewSaveRevision = 0
   let lastPlaybackSaved = 0
 
   function changeMode(next: 'video' | 'music', focus = false) {
@@ -108,7 +114,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
   const taskTone = computed(() => task.value?.status || 'idle')
   const summaryTone = computed(() => summaryTask.value?.status || 'idle')
   const mindMapTone = computed(() => mindMapTask.value?.status || 'idle')
-  const canDownload = computed(() => Boolean(parseResult.value && url.value.trim() && !loadingDownload.value && !savingFile.value
+  const canDownload = computed(() => Boolean(parseResult.value && url.value.trim() && !loadingFormats.value && !loadingDownload.value && !savingFile.value
     && !['pending', 'running'].includes(task.value?.status || '')))
   const canSummarize = computed(() => Boolean(parseResult.value && url.value.trim() && !loadingSummary.value
     && !['pending', 'running'].includes(summaryTask.value?.status || '') && !['pending', 'running'].includes(mindMapTask.value?.status || '')))
@@ -126,7 +132,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     if (!parseResult.value) return null
     return selectPreviewFormat(parseResult.value.formats, selectedFormat.value)
   })
-  const canPreview = computed(() => Boolean(parseResult.value && (previewFormat.value || !parseResult.value.formats.length
+  const canPreview = computed(() => Boolean(parseResult.value && !loadingFormats.value && (previewFormat.value || !parseResult.value.formats.length
     || (localVideoUrl.value && !localPreviewFailed.value)) && previewState.value !== 'loading'))
 
   const { stopSummaryPolling, stopMindMapPolling, startSummary, pollSummary, startMindMap, pollMindMap } = useVideoSummary({
@@ -154,7 +160,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     requestBilibiliLogin: bilibili.requestBilibiliLogin,
     requestBilibiliSpeechConfirmation: bilibili.requestBilibiliSpeechConfirmation,
   })
-  const { startDownload, startPolling, saveFinishedFile, resetDownload, cancelSave, fileSaved, saveProgress, downloadDestination } = useVideoDownload({
+  const { startDownload, startPolling, saveFinishedFile, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination } = useVideoDownload({
     url,
     parseResult,
     activeRecordId,
@@ -175,9 +181,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
 
   function suggestedExtension() {
     const selected = parseResult.value?.formats.find((item) => item.format_id === selectedFormat.value)
-    const ext = selected?.ext?.toLowerCase()
-    if (ext === 'm4a' || ext === 'mp3' || selected?.label.includes('音频')) return 'm4a'
-    return 'mp4'
+    return downloadExtension(selected)
   }
 
   async function loadRecentLinks() {
@@ -210,17 +214,20 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     if (!activeRecordId.value || restoringRecord) return Promise.resolve()
     const recordId = activeRecordId.value
     const payload = viewPayload()
+    const saveRevision = ++viewSaveRevision
+    viewSaveStatus.value = '保存中'
     viewSaveQueue = viewSaveQueue.then(async () => {
       try {
         await api(`/api/videos/records/${recordId}/view`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive })
-        if (activeRecordId.value === recordId) viewSaveStatus.value = '已保存'
-      } catch (failure) { if (activeRecordId.value === recordId) viewSaveStatus.value = failure instanceof Error ? failure.message : '视图保存失败。' }
+        if (activeRecordId.value === recordId && saveRevision === viewSaveRevision) viewSaveStatus.value = '已保存'
+      } catch (failure) { if (activeRecordId.value === recordId && saveRevision === viewSaveRevision) viewSaveStatus.value = failure instanceof Error ? failure.message : '视图保存失败。' }
     })
     return viewSaveQueue
   }
 
   function scheduleVideoView() {
     if (restoringRecord || !activeRecordId.value) return
+    viewSaveRevision++
     viewSaveStatus.value = '保存中'
     window.clearTimeout(viewSaveTimer)
     viewSaveTimer = window.setTimeout(() => void saveVideoView(), 650)
@@ -293,7 +300,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     } catch (failure) {
       if (revision === revisions.record) { activeRecordId.value = ''; parseResult.value = null; summaryTask.value = null; mindMapTask.value = null; task.value = null; errorMessage.value = failure instanceof Error ? failure.message : '记录加载失败。'; window.history.replaceState(null, '', '#workspace') }
     } finally {
-      if (revision === revisions.record) { restoringRecord = false; scheduleVideoView() }
+      if (revision === revisions.record) { restoringRecord = false; scheduleVideoView(); void refreshBilibiliFormats() }
     }
   }
 
@@ -357,13 +364,40 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     if (!activeRecordId.value || (formatsFresh && !force)) return true
     const revision = revisions.record
     const id = activeRecordId.value
+    const selection = ++formatRevision
     const fresh: ParseResult = await api(`/api/videos/records/${id}/formats?force=${force}`, { method: 'POST' })
-    if (revision !== revisions.record || id !== activeRecordId.value || !parseResult.value) return false
+    if (selection !== formatRevision || revision !== revisions.record || id !== activeRecordId.value || !parseResult.value) return false
     const refreshed = refreshDownloadFormats(parseResult.value, fresh, selectedFormat.value)
     parseResult.value = refreshed.result
     selectedFormat.value = refreshed.selectedId
     formatsFresh = true
     return true
+  }
+
+  async function refreshBilibiliFormats() {
+    const page = parseResult.value?.webpage_url || url.value
+    if (!parseResult.value || !activeRecordId.value || !/^https?:\/\/(?:[^/]+\.)?(?:bilibili\.com|b23\.tv)(?:\/|$)/i.test(page)) return
+    const revision = revisions.record
+    const id = activeRecordId.value
+    const selection = ++formatRevision
+    formatsFresh = false
+    loadingFormats.value = true
+    resetPreview()
+    try {
+      const fresh: ParseResult = await api(`/api/videos/records/${id}/formats?force=true`, { method: 'POST' })
+      if (selection !== formatRevision || revision !== revisions.record || id !== activeRecordId.value || !parseResult.value) return
+      const refreshed = refreshBilibiliSelection(parseResult.value, fresh, selectedFormat.value)
+      parseResult.value = refreshed.result
+      selectedFormat.value = refreshed.selectedId
+      formatsFresh = true
+      recordMessage.value = refreshed.selectionLost ? '原先选择的画质已不可用，请重新选择。' : '已刷新当前账号可用画质。'
+      if (fresh.bilibili_access?.mode === 'expired') void bilibili.refreshBilibiliStatus()
+      scheduleVideoView()
+    } catch (failure) {
+      if (selection === formatRevision && revision === revisions.record) errorMessage.value = failure instanceof Error ? failure.message : '画质刷新失败，请稍后重试。'
+    } finally {
+      if (selection === formatRevision) loadingFormats.value = false
+    }
   }
 
   function reparseHistory(target: string) { videoWorkspace.value = 'current'; url.value = target; void parseVideo(true) }
@@ -563,6 +597,10 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
           ? await api<ParseResult>(`/api/videos/records/${recordId}/formats?force=false`, { method: 'POST', signal: controller.signal })
           : parseResult.value
         if (revision !== revisions.record || request !== revisions.preview) return
+        if (fresh?.bilibili_access && selected && !selected.format_id.startsWith('saved:')
+          && !fresh.formats.some(item => item.format_id === selected.format_id)) {
+          throw new Error('原先选择的画质已失效，请刷新画质并重新选择。')
+        }
         const matched = matchRefreshedFormat(fresh?.formats || [], selected)
         playbackFormat = selectPreviewFormat(fresh?.formats || [], matched?.format_id || '')
         if (!playbackFormat) throw new Error('当前视频没有可用的播放源。')
@@ -703,6 +741,8 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
 
   return {
     ...bilibili,
+    loadingFormats,
+    refreshBilibiliFormats,
     activeRecordId,
     browserBusy,
     browserSession,
@@ -758,6 +798,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     saveFinishedFile,
     saveMessage,
     saveProgress,
+    downloadProgress,
     downloadDestination,
     savePlaybackProgress,
     saveVideoView,

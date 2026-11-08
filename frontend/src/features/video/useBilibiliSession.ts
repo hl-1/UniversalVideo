@@ -2,7 +2,7 @@ import { onBeforeUnmount, ref } from 'vue'
 import { readApiError } from '../../shared/api/client.ts'
 
 export type BilibiliChoice = 'confirmed' | 'speech' | 'cancel'
-type Binding = { bound: boolean; nickname: string; expires_at?: number | null }
+type Binding = { bound: boolean; nickname: string; expires_at?: number | null; connection_id?: string }
 type Qr = { login_id: string; status: 'waiting_scan' | 'waiting_confirm' | 'expired' | 'confirmed'; qr_image?: string; expires_at?: number }
 
 export function useBilibiliSession() {
@@ -70,7 +70,8 @@ export function useBilibiliSession() {
       bilibiliQr.value = { ...qr, ...result }
       if (result.status === 'confirmed') {
         statusRevision++
-        bilibiliStatus.value = { bound: true, nickname: result.nickname }
+        bilibiliStatus.value = { bound: true, nickname: result.nickname,
+          ...(result.connection_id ? { connection_id: result.connection_id } : {}) }
         closeBilibiliLogin('confirmed')
         return
       }

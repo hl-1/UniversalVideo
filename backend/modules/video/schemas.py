@@ -66,6 +66,17 @@ class FormatInfo(BaseModel):
     has_video: bool | None = None
 
 
+class BilibiliRestrictedQuality(BaseModel):
+    quality: int
+    label: str
+    requirement: Literal["login", "vip", "unavailable"]
+
+
+class BilibiliAccessInfo(BaseModel):
+    mode: Literal["guest", "bound", "expired"]
+    restricted_qualities: list[BilibiliRestrictedQuality] = Field(default_factory=list)
+
+
 class ParseResponse(BaseModel):
     title: str
     thumbnail: str | None = None
@@ -74,6 +85,7 @@ class ParseResponse(BaseModel):
     webpage_url: str | None = None
     formats: list[FormatInfo]
     record_id: str | None = None
+    bilibili_access: BilibiliAccessInfo | None = None
 
 
 class DownloadResponse(BaseModel):

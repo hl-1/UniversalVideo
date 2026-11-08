@@ -26,6 +26,7 @@ export async function saveResponseToFile(
   onProgress: (written: number, total: number | null) => void,
   onClosing: () => void,
   timeoutMs = SAVE_IDLE_TIMEOUT_MS,
+  beforeClose?: (written: number) => Promise<void>,
 ) {
   let writable: FilePickerWritable | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
@@ -77,6 +78,9 @@ export async function saveResponseToFile(
     }
     if (!written || (total !== null && written !== total)) throw new Error('保存的数据不完整，请重试另存为。')
     onClosing()
+    // A streaming mux can end without a Content-Length. Confirm the producer's
+    // final validation before publishing the file with close().
+    if (beforeClose) await wait(() => beforeClose!(written))
     await wait(() => writable!.close())
   } catch (error) {
     // Cleanup must not leave the UI blocked behind a stalled read/write.

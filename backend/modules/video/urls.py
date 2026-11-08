@@ -115,6 +115,8 @@ def _clean_error(error: Exception, url: str | None = None) -> str:
     text = str(error).strip()
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     text = text.replace("ERROR:", "").strip()
+    if url and _is_bilibili_url(url) and "Requested format is not available" in text:
+        return "所选 B站画质当前不可用，请检查登录及会员状态，刷新画质后重新选择。"
     if url and _is_bilibili_url(url) and "B站公开 API 解析失败" in text:
         return text
     if url and _is_bilibili_url(url) and "412" in text:

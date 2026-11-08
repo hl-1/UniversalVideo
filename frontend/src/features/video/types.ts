@@ -15,6 +15,10 @@ export type ParseResult = {
   uploader?: string | null
   webpage_url?: string | null
   formats: VideoFormat[]
+  bilibili_access?: {
+    mode: 'guest' | 'bound' | 'expired'
+    restricted_qualities: Array<{ quality: number; label: string; requirement: 'login' | 'vip' | 'unavailable' }>
+  } | null
 }
 
 export type TaskStatus = 'pending' | 'running' | 'finished' | 'failed' | 'cancelled'

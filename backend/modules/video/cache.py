@@ -25,6 +25,9 @@ def parse_key(url: str, uid: int | None = None) -> str:
     from backend.infrastructure import platform_access, video_proxy
     platform_access.require(url)
     identity = url
+    from backend.modules.video import bilibili_access
+    if scope := bilibili_access.current_revision(url):
+        identity += "\0bilibili-v1\0" + scope
     if platform_access.platform(url):
         identity += "\0" + video_proxy.selected(url)["revision"]
     return key("parse", hashlib.sha256(identity.encode()).hexdigest(), uid)

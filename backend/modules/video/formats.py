@@ -5,6 +5,7 @@ from typing import Any
 from backend.modules.video import schemas as video_schemas
 from backend.modules.video import thumbnails as video_thumbnails
 from backend.infrastructure import platform_access
+from backend.modules.video import urls
 
 
 def pornhub_selector(height: int, extension: str = "mp4", hls: bool = True) -> str:
@@ -36,9 +37,13 @@ def _format_label(item: dict[str, Any]) -> str:
 
 
 def _extract_formats(info: dict[str, Any]) -> list[video_schemas.FormatInfo]:
+    bilibili = urls._is_bilibili_url(info.get("webpage_url") or "") or str(info.get("extractor_key", "")).lower().startswith("bilibili")
     candidates: list[video_schemas.FormatInfo] = []
     seen: set[str] = set()
     items = info.get("formats") or ([info] if info.get("url") else [])
+    if bilibili:
+        items = sorted(items, key=lambda item: (item.get("vcodec") != "none", item.get("height") or 0,
+                       item.get("quality") or 0, item.get("fps") or 0, item.get("tbr") or 0), reverse=True)
     for item in items:
         raw_format_id = str(item.get("format_id") or ("best" if item is info else ""))
         if not raw_format_id or raw_format_id in seen:
@@ -51,6 +56,16 @@ def _extract_formats(info: dict[str, Any]) -> list[video_schemas.FormatInfo]:
         has_audio = item.get("acodec") not in (None, "none")
         format_id = raw_format_id
         label = _format_label(item)
+        if bilibili:
+            codec = str(item.get("vcodec") or "").lower()
+            codec_label = next((name for prefix, name in (("avc", "H.264"), ("h264", "H.264"),
+                ("hev", "H.265"), ("hvc", "H.265"), ("hevc", "H.265"), ("av01", "AV1")) if codec.startswith(prefix)), "")
+            extras = [codec_label]
+            if item.get("fps"):
+                extras.append(f"{item['fps']:g} fps")
+            if item.get("dynamic_range") not in {None, "SDR"}:
+                extras.append(item["dynamic_range"])
+            label += "".join(f" · {value}" for value in extras if value)
         if (platform_access.platform(info.get("webpage_url")) == "pornhub" or str(info.get("extractor_key", "")).lower() == "pornhub") and item.get("height") and item.get("ext") in {"mp4", "webm"}:
             format_id = pornhub_selector(int(item["height"]), item["ext"], str(item.get("protocol", "")).startswith("m3u8"))
             label += " · HLS" if str(item.get("protocol", "")).startswith("m3u8") else " · HTTP"
@@ -77,4 +92,4 @@ def _extract_formats(info: dict[str, Any]) -> list[video_schemas.FormatInfo]:
             -(fmt.filesize or 0),
         ),
     )
-    return preferred[:12]
+    return candidates if bilibili else preferred[:12]

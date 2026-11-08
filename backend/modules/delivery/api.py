@@ -39,6 +39,7 @@ class PlanRequest(BaseModel):
     audio_format: Literal["original", "m4a", "mp3"] = "original"
     destination: Literal["device", "library"] = "device"
     compatibility: bool = False
+    stream_video: bool = False
 
 
 class CompletionRequest(BaseModel):
@@ -68,6 +69,12 @@ def content(identity: str, request: Request):
         path = storage.resource_path("file", plan["source_filename"]) if plan["mode"] == "file" else service.task_path(plan["task_id"])
         return storage.media_response(path, download=True)
     headers = {"Cache-Control": "private, no-store", "X-Accel-Buffering": "no", "Content-Disposition": disposition(plan["filename"])}
+    if plan["mode"] == "stream":
+        from backend.modules.delivery import video_stream
+        if request.headers.get("range"):
+            raise HTTPException(416, "合并下载需要从头开始。")
+        headers["Accept-Ranges"] = "none"
+        return Response(headers=headers, media_type="video/mp4") if request.method == "HEAD" else StreamingResponse(video_stream.stream(plan), headers=headers, media_type="video/mp4")
     if plan.get("audio"):
         if request.headers.get("range"):
             raise HTTPException(416, "转换音轨需要从头下载。")
@@ -86,26 +93,19 @@ def content(identity: str, request: Request):
 
 @router.get("/{identity}/state")
 def download_state(identity: str):
-    plan = service.load(identity)
+    plan = service.progress_plan(identity)
     return service.state(plan)
 
 
 @router.post("/{identity}/complete")
 def complete(identity: str, payload: CompletionRequest):
-    try:
-        plan = service.load(identity, check_state=False)
-    except HTTPException as exc:
-        if exc.status_code != 410:
-            raise
-        row = accounts.resource("delivery", identity)
-        if row["user_id"] != accounts.owner_id():
-            raise HTTPException(404, "下载不存在。")
-        old = json.loads(row["payload"])
-        if old.get("origin_sid") != accounts.current().session_id or old.get("device_id") != accounts.current().device_id:
-            raise HTTPException(404, "本设备没有此下载记录。")
-        plan = old | {"uid": row["user_id"], "id": identity}
+    plan = service.progress_plan(identity)
     if payload.status == "completed" and payload.completion_source != "filesystem":
         raise HTTPException(422, "浏览器接管下载不能确认为本机保存完成。")
+    if payload.status == "completed" and plan.get("mode") == "stream":
+        current = service.state(plan)
+        if current.get("stream_status") != "verified" or int(current.get("transferred_bytes", 0)) != payload.transferred_bytes:
+            raise HTTPException(409, "音视频尚未通过完整性校验，不能确认保存完成。")
     source = payload.completion_source
     if payload.status == "library_saved":
         if plan.get("destination") != "library" or not plan.get("task_id"):

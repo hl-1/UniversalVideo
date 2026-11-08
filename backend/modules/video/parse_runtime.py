@@ -88,6 +88,12 @@ def scope(budget=None):
 
 
 def resolve(url, factory, *, force=False):
+    from backend.modules.video import bilibili_access
+    with bilibili_access.scope(url):
+        return _resolve(url, factory, force=force)
+
+
+def _resolve(url, factory, *, force=False):
     """Only extraction is shared. Each HTTP request keeps its own history record."""
     from backend.modules.video import cache, parse_cache
     from backend.infrastructure import platform_access, video_proxy
@@ -96,7 +102,9 @@ def resolve(url, factory, *, force=False):
     route_revision = (route or {}).get("revision", "")
 
     uid = accounts.owner_id() if accounts.principal.get() else 0
-    identity = (uid, (url, route_revision), force)
+    from backend.modules.video import bilibili_access
+    access = bilibili_access.active.get()
+    identity = (uid, (url, route_revision, access.revision if access else ""), force)
     cache_identity = identity[:2]
     with lock:
         flight = flights.get(identity)
@@ -120,6 +128,8 @@ def resolve(url, factory, *, force=False):
                         if result is None:
                             result = factory(url)
                             check()
+                            if access:
+                                access.check(force=True)
                             with lock:
                                 if epochs.get(cache_identity) == generation:
                                     check()
@@ -142,6 +152,8 @@ def resolve(url, factory, *, force=False):
     started = time.monotonic()
     try:
         result, timings = future.result(timeout=max(0.001, extraction_budget.deadline - time.monotonic()))
+        if access:
+            access.check(force=True)
         if budget := current.get():
             budget.timings.update(timings)
             budget.timings["resolve"] = round((time.monotonic() - started) * 1000, 1)

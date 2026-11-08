@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { saveRemoteFile } from '../../shared/downloads'
 import MindMapCanvas from './components/MindMapCanvas.vue'
 import ExecutionTiming from './components/ExecutionTiming.vue'
@@ -6,15 +7,17 @@ import BilibiliLoginDialog from './components/BilibiliLoginDialog.vue'
 import VideoHistory from './components/VideoHistory.vue'
 import WatermarkEditor from '../watermark/WatermarkEditor.vue'
 import OverseasPlatforms from './OverseasPlatforms.vue'
-import { ArrowRight, Download, Eraser, ExternalLink, History, LoaderCircle, Music2, Play, RotateCcw, ShieldCheck, Trash2, Video, X } from 'lucide-vue-next'
+import { ArrowRight, ChevronDown, Download, Eraser, ExternalLink, History, LoaderCircle, Music2, Play, RotateCcw, ShieldCheck, Trash2, Video, X } from 'lucide-vue-next'
 import { formatDuration, plainMarkdown } from './format'
 import { useVideoWorkspace } from './useVideoWorkspace'
+import { bilibiliQualityOptions } from './videoFormats'
 
 const emit = defineEmits<{ back: []; activate: [] }>()
 const returnMusicCenter = () => { resetPreview(); emit('back') }
 const {
   bilibiliStatus, bilibiliDialog, bilibiliForSummary, bilibiliSpeechOnly, bilibiliBusy, bilibiliError, bilibiliQr,
   openBilibiliLogin, refreshBilibiliQr, closeBilibiliLogin, disconnectBilibili,
+  loadingFormats, refreshBilibiliFormats,
   activeRecordId,
   browserBusy,
   browserSession,
@@ -30,6 +33,7 @@ const {
   currentMapView,
   errorMessage,
   fileSaved,
+  downloadProgress,
   handlePreviewError,
   handlePreviewReady,
   handlePreviewFirstFrame,
@@ -99,6 +103,67 @@ const {
   videoWorkspace,
   viewSaveStatus,
 } = useVideoWorkspace(returnMusicCenter, () => emit('activate'))
+
+const qualityMenuOpen = ref(false)
+const qualityMenuAbove = ref(false)
+const qualityMenuHeight = ref(440)
+const qualityRoot = ref<HTMLElement | null>(null)
+const qualityTrigger = ref<HTMLButtonElement | null>(null)
+const qualityMenuId = useId()
+const isBilibili = computed(() => Boolean(parseResult.value?.bilibili_access)
+  || sourceHost.value === 'bilibili.com' || sourceHost.value.endsWith('.bilibili.com') || sourceHost.value === 'b23.tv')
+const qualities = computed(() => bilibiliQualityOptions(parseResult.value?.formats || [], selectedFormat.value))
+const selectedQuality = computed(() => qualities.value.find(item => item.format_ids.includes(selectedFormat.value)))
+function toggleQualityMenu() {
+  if (!qualityMenuOpen.value) {
+    const rect = qualityTrigger.value?.getBoundingClientRect()
+    if (rect) {
+      const above = rect.top - 16
+      const below = window.innerHeight - rect.bottom - 16
+      const needed = Math.min(440, (qualities.value.length + 1) * 48 + 18)
+      qualityMenuAbove.value = below < needed && above > below
+      qualityMenuHeight.value = Math.max(80, Math.min(440, qualityMenuAbove.value ? above : below))
+    }
+  }
+  qualityMenuOpen.value = !qualityMenuOpen.value
+}
+function chooseQuality(id: string) {
+  selectedFormat.value = id
+  qualityMenuOpen.value = false
+  resetPreview()
+  void nextTick(() => qualityTrigger.value?.focus())
+}
+function closeQualityMenu(event: PointerEvent) {
+  if (event.target instanceof Node && !qualityRoot.value?.contains(event.target)) qualityMenuOpen.value = false
+}
+function leaveQualityMenu(event: FocusEvent) {
+  if (!(event.relatedTarget instanceof Node) || !qualityRoot.value?.contains(event.relatedTarget)) qualityMenuOpen.value = false
+}
+async function qualityKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && qualityMenuOpen.value) {
+    event.preventDefault(); qualityMenuOpen.value = false; qualityTrigger.value?.focus(); return
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  if (!qualityMenuOpen.value) toggleQualityMenu()
+  await nextTick()
+  const options = Array.from(qualityRoot.value?.querySelectorAll<HTMLButtonElement>('[role="option"]') || [])
+  if (!options.length) return
+  const index = options.findIndex(item => item === document.activeElement)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
+    : event.key === 'ArrowDown' ? (index + 1) % options.length : index < 0 ? options.length - 1 : (index - 1 + options.length) % options.length
+  options[next]?.focus()
+}
+watch([activeRecordId, loadingFormats], () => { qualityMenuOpen.value = false })
+watch([isBilibili, qualities, selectedFormat], () => {
+  const selected = parseResult.value?.formats.find(item => item.format_id === selectedFormat.value)
+  if (isBilibili.value && selected && (selected.has_video === false || /^(?:音频|audio)/i.test(selected.label)
+    || ['m4a', 'mp3', 'aac', 'wav', 'flac', 'opus', 'ogg'].includes(selected.ext?.toLowerCase() || ''))) {
+    selectedFormat.value = ''; resetPreview()
+  }
+})
+onMounted(() => document.addEventListener('pointerdown', closeQualityMenu))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', closeQualityMenu))
 defineExpose({ open })
 </script>
 
@@ -155,7 +220,7 @@ defineExpose({ open })
 
           <p v-if="errorMessage" class="error-text">{{ errorMessage }}</p>
           <p v-if="recordMessage" class="video-record-message">{{ recordMessage }}</p>
-          <p v-if="activeRecordId && viewSaveStatus" class="video-save-status" :class="{ failed: !['已保存', '保存中'].includes(viewSaveStatus) }" role="status">{{ viewSaveStatus }}</p>
+          <p v-if="activeRecordId && viewSaveStatus" class="video-save-status" :class="{ failed: !['已保存', '保存中'].includes(viewSaveStatus) }" role="status">{{ viewSaveStatus === '已保存' ? '播放进度与选项已保存' : viewSaveStatus === '保存中' ? '正在保存播放进度与选项' : viewSaveStatus }}</p>
           <div v-if="verificationTarget || browserSession?.visible" class="browser-verification" role="status" aria-live="polite">
             <div class="verification-status"><ShieldCheck :size="18" /><span>{{ verificationMessage }}</span></div>
             <div class="verification-actions">
@@ -228,15 +293,33 @@ defineExpose({ open })
                 <button type="button" class="secondary-action compact" @click="startPreview()">重试播放</button>
               </div>
               <p v-if="previewNotice" class="video-record-message" role="status">{{ previewNotice }}<button v-if="silentPreviewUrl" type="button" class="secondary-action compact" @click="continueSilentPreview">继续无声预览</button></p>
-              <label class="format-select">
+              <div v-if="isBilibili" ref="qualityRoot" class="quality-select" @keydown="qualityKeydown" @focusout="leaveQualityMenu">
+                <span class="quality-caption">下载画质</span>
+                <button ref="qualityTrigger" type="button" class="quality-trigger" :disabled="loadingFormats"
+                  aria-label="下载画质" aria-haspopup="listbox" :aria-expanded="qualityMenuOpen" :aria-controls="qualityMenuId"
+                  @click="toggleQualityMenu">
+                  <span>{{ selectedQuality?.label || '自动' }}<em v-if="selectedQuality?.hdr"> · {{ selectedQuality.hdr }}</em></span>
+                  <ChevronDown :size="17" aria-hidden="true" :class="{ rotated: qualityMenuOpen }" />
+                </button>
+                <div v-if="qualityMenuOpen" :id="qualityMenuId" class="quality-menu" :class="{ 'opens-above': qualityMenuAbove }"
+                  :style="{ maxHeight: `${qualityMenuHeight}px` }" role="listbox" aria-label="下载画质选项">
+                  <button v-for="item in qualities" :key="`${item.label}:${item.hdr}`" type="button" role="option"
+                    :aria-selected="item.format_ids.includes(selectedFormat)" @click="chooseQuality(item.format_id)">
+                    <span>{{ item.label }}<em v-if="item.hdr"> · {{ item.hdr }}</em></span>
+                  </button>
+                  <button type="button" role="option" :aria-selected="selectedFormat === ''" @click="chooseQuality('')">自动</button>
+                </div>
+              </div>
+              <label v-else class="format-select">
                 <span>下载格式</span>
-                <select v-model="selectedFormat" @change="resetPreview">
+                <select v-model="selectedFormat" :disabled="loadingFormats" @change="resetPreview">
                   <option value="">自动选择最佳格式</option>
                   <option v-for="item in parseResult.formats" :key="item.format_id" :value="item.format_id">
                     {{ item.label }}
                   </option>
                 </select>
               </label>
+              <p v-if="isBilibili" class="quality-audio-hint">自动合并音视频，保存为一个带声音的视频文件。</p>
               <select v-model="downloadDestination" :disabled="loadingDownload || savingFile" aria-label="下载保存目标"><option value="device">保存到本机</option><option value="library">保存到云端资料库</option></select>
               <button class="primary-action" :disabled="!canDownload" @click="startDownload">
                 {{ loadingDownload ? '下载处理中' : downloadDestination === 'library' ? '保存到云端资料库' : '选择位置并下载' }}
@@ -247,9 +330,13 @@ defineExpose({ open })
               <label class="generation-option"><input v-model="generateMindMap" type="checkbox" :disabled="!canSummarize" />同时生成思维导图</label>
               <div v-if="sourceHost === 'bilibili.com' || sourceHost.endsWith('.bilibili.com') || sourceHost === 'b23.tv'" class="bili-binding">
                 <span>{{ bilibiliStatus.bound ? `B站已连接 · ${bilibiliStatus.nickname}` : 'B站未连接' }}</span>
+                <button :disabled="loadingFormats || loadingParse" @click="refreshBilibiliFormats">{{ loadingFormats ? '刷新中…' : '刷新画质' }}</button>
                 <button v-if="bilibiliStatus.bound" :disabled="bilibiliBusy" @click="disconnectBilibili">解除绑定</button>
                 <button v-else :disabled="bilibiliBusy" @click="openBilibiliLogin">扫码登录</button>
                 <small v-if="bilibiliError && !bilibiliDialog" role="alert">{{ bilibiliError }}</small>
+                <small v-if="parseResult.bilibili_access?.mode === 'expired'" role="status">B站连接已失效，当前为游客画质，请重新扫码连接。</small>
+                <small v-else-if="parseResult.bilibili_access?.mode === 'guest'">当前为游客画质，连接 B站账号可获取更多画质。</small>
+                <small v-if="parseResult.bilibili_access?.restricted_qualities.length">未开放画质：{{ parseResult.bilibili_access.restricted_qualities.map(item => `${item.label}（${item.requirement === 'vip' ? '需要大会员' : item.requirement === 'login' ? '需要登录' : '平台暂未提供'}）`).join('、') }}</small>
               </div>
             </div>
           </div>
@@ -329,11 +416,16 @@ defineExpose({ open })
           </div>
 
           <div v-if="task" class="task-card" :class="`tone-${taskTone}`">
+            <ol v-if="savingFile" class="download-stages" aria-label="下载阶段">
+              <li :class="{ active: downloadProgress?.phase === 'preparing', done: downloadProgress?.phase !== 'preparing' }"><span>{{ downloadProgress?.phase === 'preparing' ? '1' : '✓' }}</span>准备下载</li>
+              <li :class="{ active: downloadProgress?.phase !== 'preparing' }"><span>2</span>下载并保存</li>
+            </ol>
             <div class="task-head">
-              <span>{{ task.status === 'finished' ? (savingFile ? '正在保存到本机' : fileSaved ? '已保存到本机' : '视频文件已就绪') : task.status === 'failed' ? '处理失败' : '任务进行中' }}</span>
-              <strong>{{ Math.round(task.progress) }}%</strong>
+              <span>{{ savingFile ? (downloadProgress?.phase === 'preparing' ? '准备下载' : downloadProgress?.phase === 'closing' ? '正在完成写入' : '下载并保存') : task.status === 'finished' ? (fileSaved ? '已保存到本机' : task.message?.includes('已交给浏览器') ? '已交给浏览器下载' : '视频文件已就绪') : task.status === 'failed' ? '下载失败' : task.status === 'cancelled' ? '已取消' : '任务进行中' }}</span>
+              <strong v-if="!savingFile || downloadProgress?.percent != null">{{ Math.round(savingFile ? downloadProgress?.percent || 0 : task.progress) }}%</strong>
             </div>
-            <div class="progress-track">
+            <progress v-if="savingFile" class="download-progress" :value="downloadProgress?.percent ?? undefined" max="100" aria-label="下载并保存进度" />
+            <div v-else class="progress-track">
               <span :style="{ width: `${Math.max(4, task.progress)}%` }"></span>
             </div>
             <p aria-live="polite">{{ task.error || (savingFile ? saveProgress : fileSaved ? '已保存到你选择的位置。' : task.message) }}</p>
@@ -341,7 +433,7 @@ defineExpose({ open })
               {{ savingFile ? '保存中' : fileSaved ? '已保存' : '另存为' }}
             </button>
             <button v-if="fileSaved && !savingFile" class="secondary-action compact" @click="saveFinishedFile()">再次另存为</button>
-            <button v-if="savingFile" class="secondary-action compact" @click="cancelSave">取消保存</button>
+            <button v-if="savingFile" class="secondary-action compact" @click="cancelSave">取消下载</button>
             <a v-if="task.status === 'finished' && task.filename && task.destination !== 'device'" class="secondary-action compact watermark-entry" href="#watermark"><Eraser :size="16" aria-hidden="true" />去水印</a>
           </div>
           </div>
@@ -374,8 +466,30 @@ defineExpose({ open })
 </template>
 
 <style scoped>
+.download-stages { display: flex; flex-wrap: wrap; gap: 12px 28px; list-style: none; padding: 0; margin: 0 0 18px; font-size: 13px; color: #64748b; }
+.download-stages li { display: flex; align-items: center; gap: 8px; }
+.download-stages li span { display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid #cbd5e1; border-radius: 50%; }
+.download-stages li.active { color: #176bba; font-weight: 700; }
+.download-stages li.active span { color: #fff; background: #176bba; border-color: #176bba; }
+.download-stages li.done { color: #15803d; }
+.download-progress { display: block; width: 100%; height: 8px; margin: 12px 0; accent-color: #176bba; }
 .bili-binding { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; font-size: 12px; color: #64748b; }
 .bili-binding button { border: 0; background: transparent; padding: 5px 0; font: inherit; color: #4268d9; cursor: pointer; }
-.bili-binding small { width: 100%; color: #bf3445; }
+.bili-binding small { width: 100%; overflow-wrap: anywhere; color: #64748b; }
+.bili-binding small[role="alert"] { color: #bf3445; }
+.quality-select { position: relative; margin-top: 16px; min-width: 0; }
+.quality-caption { display: block; margin-bottom: 8px; color: #475569; font-size: 13px; font-weight: 700; }
+.quality-trigger { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; color: #0f172a; font: inherit; text-align: left; cursor: pointer; }
+.quality-trigger em, .quality-menu em { font-style: italic; font-weight: 800; white-space: nowrap; }
+.quality-trigger svg { flex-shrink: 0; transition: transform .15s; }
+.quality-trigger svg.rotated { transform: rotate(180deg); }
+.quality-trigger:disabled { opacity: .6; cursor: wait; }
+.quality-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; width: min(100%, 320px); max-height: min(440px, 65dvh); overflow-y: auto; overscroll-behavior: contain; padding: 8px 0; border: 1px solid #ffffff12; border-radius: 10px; background: rgb(28 28 30 / 96%); box-shadow: 0 12px 32px #0f172a38; }
+.quality-menu.opens-above { top: auto; bottom: calc(100% - 22px); }
+.quality-menu button { display: flex; width: 100%; min-height: 48px; align-items: center; padding: 12px 20px; border: 0; background: transparent; color: #f8fafc; font: inherit; font-size: 16px; line-height: 1.4; text-align: left; cursor: pointer; }
+.quality-menu button[aria-selected="true"] { color: #00b8ec; }
+.quality-menu button:hover, .quality-menu button:focus-visible { background: #ffffff0f; outline: 2px solid #00b8ec; outline-offset: -2px; }
+.quality-audio-hint { margin: 8px 0; color: #64748b; font-size: 12px; line-height: 1.6; }
+@media (max-width: 480px) { .quality-menu button { padding: 12px 16px; } }
 .generation-option{display:flex;align-items:center;gap:8px;font-size:13px;color:#52647c;padding-top:10px}.generation-option input{width:16px;height:16px}
 </style>

@@ -34,6 +34,7 @@ from backend.modules.video import resources as video_resources
 from backend.modules.video import sniffing as video_sniffing
 from backend.modules.video import tasks as video_tasks
 from backend.modules.video import urls as video_urls
+from backend.modules.video import bilibili_access
 
 
 def _progress_hook(task: video_tasks.DownloadTask):
@@ -178,7 +179,7 @@ def _run_domestic_download(task: video_tasks.DownloadTask) -> None:
                         if downloader is HttpFD:
                             video_transfer.download(media["url"], source, referer=task.url, headers=media_headers,
                                 root=task.directory("temp") / "transfers", owner=task.user_id,
-                                key=f"{task.url}:{task.media_type}:{task.audio_format}:{task.format_id or 'best'}:{getattr(task, 'route_revision', '')}:{index}",
+                                key=f"{task.url}:{task.media_type}:{task.audio_format}:{task.format_id or 'best'}:{getattr(task, 'route_revision', '')}:{getattr(task, 'credential_scope', '')}:{index}",
                                 task_id=task.task_id, progress=hook, check=check, cancel=task.cancel)
                         elif downloader in {HlsFD, DashSegmentsFD}:
                             native_media = True
@@ -589,7 +590,9 @@ def _remember_audio_download(target: Path, metadata: dict, *, task=None) -> None
 
 def _run_download(task: video_tasks.DownloadTask) -> None:
     try:
-        with video_proxy.scope(task.url) as route:
+        with video_proxy.scope(task.url) as route, bilibili_access.scope(task.url) as access:
+            task.bilibili_access = access
+            task.credential_scope = access.revision if access else ""
             task.route_revision = (route or {}).get("revision")
             if (video_network.domestic(task.url) or platform_access.platform(task.url)) and not (task.format_id or "").startswith("music:"):
                 _run_domestic_download(task)

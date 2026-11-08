@@ -98,7 +98,7 @@ def check(plan):
 
 def save_plan(plan):
     plan.update(id=secrets.token_hex(12), uid=accounts.owner_id(), sid=accounts.current().session_id, origin_sid=accounts.current().session_id, device_id=accounts.require_device(), client_kind=accounts.current().client_kind, version=2, policy_version=2)
-    ttl = cache.media_ttl([plan.get("url", "")], ceiling=600)
+    ttl = cache.media_ttl([plan.get("url", ""), *[member["url"] for member in plan.get("stream_inputs", [])]], ceiling=600)
     if ttl <= 0:
         raise HTTPException(410, "媒体链接已过期，请重新解析。")
     plan["expires_at"] = time.time() + ttl
@@ -130,6 +130,21 @@ def load(identity, *, check_state=True):
     return plan
 
 
+def progress_plan(identity):
+    """Active transfers can outlive their short-lived start URL."""
+    try:
+        return load(identity, check_state=False)
+    except HTTPException as exc:
+        if exc.status_code != 410:
+            raise
+    row = accounts.resource("delivery", identity)
+    old = json.loads(row["payload"])
+    if (row["user_id"] != accounts.owner_id() or old.get("origin_sid") != accounts.current().session_id
+            or old.get("device_id") != accounts.current().device_id):
+        raise HTTPException(404, "本设备没有此下载记录。")
+    return old | {"uid": row["user_id"], "id": identity, "mode": old.get("mode") or old.get("delivery_mode")}
+
+
 def resolve(payload, *, origin="", allow_direct=True):
     accounts.require_device()
     if payload.media_type == "audio" and payload.destination != "device":
@@ -156,7 +171,7 @@ def resolve(payload, *, origin="", allow_direct=True):
     if payload.destination == "library" or payload.compatibility:
         from backend.modules.video.api import download_endpoint
         from backend.modules.video.schemas import DownloadRequest
-        request = payload.model_dump(exclude={"title"})
+        request = payload.model_dump(exclude={"title", "stream_video"})
         result = download_endpoint(DownloadRequest.model_validate(request))
         return save_plan(base | {"mode": "task", "task_id": result.task_id})
     options = parsing._ydl_base_options(page)
@@ -192,6 +207,11 @@ def resolve(payload, *, origin="", allow_direct=True):
                     raise HTTPException(422, "暂不支持直播或 DRM 资源。")
                 members = info.get("requested_formats") or [info]
                 title = info.get("title") or title
+                if payload.stream_video and payload.media_type == "video" and len(members) == 2:
+                    from backend.modules.delivery import video_stream
+                    stream_plan = video_stream.prepare(page, info, ydl)
+                    if stream_plan:
+                        return save_plan(base | stream_plan | {"filename": filename(title, "mp4")})
                 if len(members) == 1 and members[0].get("acodec") != "none":
                     member = members[0]
                     media, ext = member.get("url"), member.get("ext") or ext
@@ -205,7 +225,7 @@ def resolve(payload, *, origin="", allow_direct=True):
     if not media or urlparse(media).path.lower().endswith((".m3u8", ".mpd")):
         from backend.modules.video.api import download_endpoint
         from backend.modules.video.schemas import DownloadRequest
-        request = payload.model_dump(exclude={"title"})
+        request = payload.model_dump(exclude={"title", "stream_video"})
         if request["audio_format"] == "original":
             request["audio_format"] = "m4a"
         result = download_endpoint(DownloadRequest.model_validate(request))
@@ -228,7 +248,8 @@ def public(plan):
     return {"download_id": plan["id"], "version": 2, "destination": plan["destination"], "mode": plan["mode"],
             "filename": plan["filename"], "expires_at": plan["expires_at"], "task_id": plan.get("task_id"),
             "url": plan["url"] if plan["mode"] == "direct" else f"/api/downloads/{plan['id']}/content",
-            "fallback_url": f"/api/downloads/{plan['id']}/content"}
+            "fallback_url": f"/api/downloads/{plan['id']}/content",
+            "state_url": f"/api/downloads/{plan['id']}/state" if plan["mode"] == "stream" else None}
 
 
 def upstream(plan, *, range_header=None, if_range=None):

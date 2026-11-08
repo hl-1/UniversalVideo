@@ -1,4 +1,4 @@
-"""Per-account Bilibili QR credentials. Provider secrets never leave this module."""
+"""Encrypted per-account Bilibili QR credentials for backend use."""
 from __future__ import annotations
 
 import base64
@@ -140,8 +140,9 @@ def _ttl(value: dict) -> int:
 
 def status(uid: int) -> dict:
     value, _ = session(uid)
+    from backend.modules.video.bilibili_access import revision
     return {"bound": bool(value), "nickname": value["nickname"] if value else "",
-            "expires_at": value["expires_at"] if value else None}
+            "expires_at": value["expires_at"] if value else None, "connection_id": revision(uid, value)}
 
 
 def cookie_header(uid: int) -> tuple[str, str | None]:
@@ -228,7 +229,9 @@ def poll_qr(uid: int, login_id: str) -> dict:
             if not client.eval(BIND, 3, key(uid, "lock"), key(uid, "qr"), key(uid, "session"),
                                nonce, raw, _seal(bound), _ttl(bound)):
                 return {"login_id": login_id, "status": "expired", "poll_after": POLL_INTERVAL}
-            return {"login_id": login_id, "status": "confirmed", "nickname": bound["nickname"], "bound": True}
+            from backend.modules.video.bilibili_access import revision
+            return {"login_id": login_id, "status": "confirmed", "nickname": bound["nickname"], "bound": True,
+                    "connection_id": revision(uid, bound)}
         if code not in {86101, 86090}:
             raise HTTPException(502, "B站扫码状态异常，请稍后重试或刷新二维码。")
         value.update(status="waiting_confirm" if code == 86090 else "waiting_scan", last_poll_at=time.time())
@@ -250,4 +253,4 @@ def cancel_qr(uid: int, login_id: str):
 
 def disconnect(uid: int):
     accounts.redis_client().delete(key(uid, "session"), key(uid, "qr"), key(uid, "lock"))
-    return {"bound": False, "nickname": "", "expires_at": None}
+    return {"bound": False, "nickname": "", "expires_at": None, "connection_id": f"guest:{uid}"}

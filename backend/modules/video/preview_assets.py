@@ -27,6 +27,7 @@ from backend.modules.accounts import service as accounts
 from backend.modules.video import cache, history, preview_cache
 from backend.modules.video import preview_sources as sources
 from backend.modules.video import preview_streams as streams
+from backend.modules.video import bilibili_access
 
 PreparationError = sources.PreparationError
 
@@ -59,6 +60,7 @@ class Job:
     prepared_inputs: tuple | None = None
     producers: int = 0
     selection: str | None = None
+    access: bilibili_access.Access | None = field(default=None, repr=False)
 
     @property
     def directory(self) -> Path:
@@ -84,6 +86,10 @@ def _write(job: Job, *, creating=False) -> bool:
 def create(media_url: str, audio_url: str | None, referer: str, record_id: str | None, alternate=False, *, format_id=None, fast=True, selection=None) -> dict:
     platform_access.require_payload({"media_url": media_url, "audio_url": audio_url, "referer": referer, "parse_record_id": record_id})
     ttl = cache.media_ttl([url for url in (media_url, audio_url) if url])
+    access = bilibili_access.capture(referer)
+    if access:
+        access.check(force=True)
+        ttl = access.ttl(ttl)
     if ttl <= 0:
         raise HTTPException(410, "播放源已过期，请重新解析。")
     authenticated = bool(accounts.principal.get())
@@ -102,11 +108,13 @@ def create(media_url: str, audio_url: str | None, referer: str, record_id: str |
                      duration=None, error_code=None, message="正在准备音视频", worker_id=WORKER_ID,
                      created_at=now, expires_at=now + ttl, alternate=alternate)
         value.update(delivery="file", complete=False, timings_ms={})
+        if access:
+            value["credential_scope"] = access.revision
         value.update(platform_access.metadata_for(value))
         route = video_proxy.selected(referer)
         if route:
             value["route_revision"] = route["revision"]
-        job = Job(token, value, authenticated, format_id=format_id, fast=fast, selection=selection)
+        job = Job(token, value, authenticated, format_id=format_id, fast=fast, selection=selection, access=access)
         if not _write(job, creating=True):
             raise HTTPException(503, "预览缓存暂不可用，请稍后重试。")
         jobs[token] = job
@@ -133,7 +141,7 @@ def reuse(page: str, selection: str | None, record_id: str) -> dict | None:
                      message="正在播放已缓存的视频" if metadata["has_audio"] else "当前源仅含画面，没有可用音频。",
                      worker_id=WORKER_ID, created_at=time.time(), expires_at=metadata["expires_at"],
                      alternate=metadata["alternate"], delivery="file", complete=True, reused=True, timings_ms={})
-        for name in ("access_scope", "source_platform", "route_revision"):
+        for name in ("access_scope", "source_platform", "route_revision", "credential_scope"):
             if name in metadata:
                 value[name] = metadata[name]
         job = Job(token, value, True)
@@ -184,6 +192,7 @@ def get(token: str) -> dict | None:
         if value is None:
             return None
         platform_access.require(value, metadata=platform_access.metadata_for(value))
+        bilibili_access.validate(value.get("referer", ""), value.get("credential_scope"))
         if platform_access.source(value) and value.get("route_revision") != video_proxy.profile()["revision"]:
             raise HTTPException(410, "代理线路已变化，请重新解析后播放。")
         if value.get("parse_record_id") and accounts.principal.get():
@@ -298,6 +307,8 @@ def _disk_usage(directory: Path) -> int:
 
 
 def _check(job: Job) -> None:
+    if job.access:
+        job.access.check()
     if job.authenticated and time.monotonic() - getattr(job, "_role_checked", 0) >= 1:
         try:
             accounts.active_worker(job.value["user_id"], source=job.value)
@@ -404,6 +415,11 @@ def _publish(job, has_audio, duration, delivery, *, complete=False):
     with lock:
         first = job.value["status"] != "ready"
         ttl = min(86400, max(1800, math.ceil(duration) + 600))
+        if job.access:
+            job.access.check(force=True)
+            ttl = job.access.ttl(ttl)
+            if ttl <= 0:
+                raise PreparationError("expired", "B站连接已过期，请重新连接后播放。")
         if delivery == "proxy":
             ttl = cache.media_ttl([job.value["media_url"]], ceiling=ttl)
         timings = job.value["timings_ms"]
@@ -611,10 +627,11 @@ def _native_stream(job):
 
 def _prepare(job: Job) -> None:
     try:
-        with video_proxy.scope(job.value["referer"]):
+        with video_proxy.scope(job.value["referer"]), bilibili_access.scope(job.value["referer"], job.access):
             _prepare_scoped(job)
-    except HTTPException:
-        job.value.update(status="failed", error_code="network_proxy", message="海外代理配置已变化或不可用，请重新播放。")
+    except HTTPException as exc:
+        job.value.update(status="failed", error_code="bilibili_access_changed" if job.access else "network_proxy",
+                         message=str(exc.detail) if job.access else "海外代理配置已变化或不可用，请重新播放。")
         _write(job)
 
 
@@ -672,6 +689,8 @@ def _prepare_scoped(job: Job) -> None:
         _publish(job, has_audio, duration, "file", complete=True)
     except Exception as exc:
         failure = exc if isinstance(exc, PreparationError) else sources.network_failure(exc)
+        if isinstance(exc, HTTPException) and job.access:
+            failure = PreparationError("bilibili_access_changed", str(exc.detail))
         if failure is None:
             logging.getLogger("videodream.video").warning("Video preview preparation failed", exc_info=True)
             failure = PreparationError("prepare_failed", "准备音视频失败，请重新解析或稍后重试。")

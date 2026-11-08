@@ -191,6 +191,8 @@ def _time_status(task, changes):
 
 
 def _checkpoint(task, changes):
+    if changes.get("status") not in {"failed", "cancelled"} and (access := getattr(task, "bilibili_access", None)):
+        access.check(force=changes.get("status") == "finished")
     if not task.user_id:
         if task.cancel.is_set() and changes.get("status") not in {"failed", "cancelled"}:
             raise RuntimeError("任务已停止。")

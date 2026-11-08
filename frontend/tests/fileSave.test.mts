@@ -106,3 +106,29 @@ test('a writer that arrives after cancellation is aborted', async () => {
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(aborted, true)
 })
+
+test('an unknown-length mux is committed only after producer validation', async () => {
+  const events: string[] = []
+  let confirm!: () => void
+  const validated = new Promise<void>(resolve => { confirm = resolve })
+  const saving = saveResponseToFile(new Response('video bytes'), {
+    async createWritable() { return { async write() { events.push('write') }, async close() { events.push('close') }, async abort() { events.push('abort') } } },
+  }, new AbortController(), () => {}, () => { events.push('closing') }, undefined, async bytes => {
+    assert.equal(bytes, 11)
+    events.push('validate')
+    await validated
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, ['write', 'closing', 'validate'])
+  confirm()
+  await saving
+  assert.equal(events.at(-1), 'close')
+})
+
+test('a failed producer validation aborts the temporary file instead of closing', async () => {
+  const events: string[] = []
+  await assert.rejects(saveResponseToFile(new Response('truncated media'), {
+    async createWritable() { return { async write() {}, async close() { events.push('close') }, async abort() { events.push('abort') } } },
+  }, new AbortController(), () => {}, () => {}, undefined, async () => { throw new Error('source failed') }), /source failed/)
+  assert.deepEqual(events, ['abort'])
+})

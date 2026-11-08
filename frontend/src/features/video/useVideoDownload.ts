@@ -3,7 +3,7 @@ import { extractHttpUrl } from '../../shared/utils/downloadInput.ts'
 import { readApiError } from '../../shared/api/client.ts'
 import { safeFilename } from './format.ts'
 import { saveResponseToFile, waitForFileSave } from './fileSave.ts'
-import { downloadFilename, downloadMedia, nativeDownload, progressText, saveMessage as deliveryMessage } from '../../shared/downloads.ts'
+import { downloadFilename, downloadMedia, nativeDownload, progressText, saveMessage as deliveryMessage, type DownloadProgress } from '../../shared/downloads.ts'
 import { downloadedPreviewUrl } from './videoPreview.ts'
 import type { ParseResult, TaskResult, FilePickerHandle } from './types'
 
@@ -58,6 +58,7 @@ export function useVideoDownload(context: DownloadContext) {
     try { return window.localStorage?.getItem(`videodream.video.saved.${id}`) === '1' } catch { return false }
   })
   const saveProgress = ref('')
+  const downloadProgress = ref<DownloadProgress | null>(null)
   const downloadDestination = ref<'device' | 'library'>('device')
 
   async function chooseSaveHandle(file?: TaskResult) {
@@ -96,17 +97,26 @@ export function useVideoDownload(context: DownloadContext) {
     try {
       // The picker must run during the click, before format refresh or parsing.
       const handle = downloadDestination.value === 'device' ? await chooseSaveHandle() : null
-      if (!await prepareFormats() || revision !== revisions.record) return
       savingFile.value = downloadDestination.value === 'device'
       task.value = { task_id: `local-${Date.now()}`, status: 'running', progress: 0, message: '正在准备下载', destination: downloadDestination.value }
+      downloadProgress.value = { phase: 'preparing', bytes: 0, total: null, speed: 0, eta: null, video: true }
+      saveProgress.value = progressText(downloadProgress.value)
+      if (!await prepareFormats() || revision !== revisions.record) return
+      controller.signal.throwIfAborted()
       const result = await downloadMedia({ url: target, title: parseResult.value?.title, format_id: selectedFormat.value || undefined,
         parse_record_id: recordId || undefined, destination: downloadDestination.value }, {
         handle, controller,
-        onTask(data) { if (revision === revisions.record) task.value = data },
+        onTask(data) {
+          if (revision !== revisions.record) return
+          task.value = data
+          saveProgress.value = data.message || '正在准备文件…'
+          downloadProgress.value = { phase: 'transferring', bytes: 0, total: null, speed: 0, eta: null, video: true, percent: Math.min(99, data.progress || 0) }
+        },
         onProgress(progress) {
           if (revision !== revisions.record) return
           saveProgress.value = progressText(progress)
-          if (task.value) task.value.progress = progress.total ? Math.min(99, progress.bytes / progress.total * 100) : 0
+          downloadProgress.value = progress
+          if (task.value && progress.percent != null) task.value.progress = progress.percent
         },
       })
       if (revision !== revisions.record) return
@@ -123,7 +133,7 @@ export function useVideoDownload(context: DownloadContext) {
       } else if (task.value && revision === revisions.record) { task.value.status = 'cancelled'; task.value.message = '下载已取消' }
     } finally {
       if (activeSave === controller) activeSave = null
-      if (revision === revisions.record) { loadingDownload.value = false; savingFile.value = false; saveProgress.value = '' }
+      if (revision === revisions.record) { loadingDownload.value = false; savingFile.value = false; saveProgress.value = ''; downloadProgress.value = null }
     }
   }
 
@@ -248,8 +258,9 @@ export function useVideoDownload(context: DownloadContext) {
     activeSave = null
     savingFile.value = false
     saveProgress.value = ''
+    downloadProgress.value = null
     saveHandle.value = null
   }
 
-  return { chooseSaveHandle, startDownload, startPolling, pollTask, saveFinishedFile, stopPolling, resetDownload, cancelSave, fileSaved, saveProgress, downloadDestination }
+  return { chooseSaveHandle, startDownload, startPolling, pollTask, saveFinishedFile, stopPolling, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination }
 }

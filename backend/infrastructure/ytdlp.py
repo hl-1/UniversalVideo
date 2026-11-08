@@ -11,7 +11,7 @@ from yt_dlp.networking.exceptions import HTTPError, TransportError
 from urllib3.exceptions import HTTPError as UrllibHTTPError, ProtocolError, ReadTimeoutError
 
 from yt_dlp import YoutubeDL as BaseYoutubeDL
-from yt_dlp.extractor.bilibili import BiliBiliIE
+from yt_dlp.extractor.bilibili import BiliBiliIE, BiliBiliBangumiIE
 from yt_dlp.utils import ExtractorError, float_or_none, int_or_none, str_or_none
 from backend.infrastructure import video_network, network, platform_access, video_proxy
 
@@ -33,7 +33,41 @@ class BilibiliVideoError(ExtractorError):
         super().__init__(message, expected=True)
 
 
-class BilibiliPublicApiIE(BiliBiliIE):
+class BilibiliFormatsMixin:
+    def extract_formats(self, play_info):
+        formats = super().extract_formats(play_info)
+        names = {item.get("quality"): item.get("new_description") or item.get("display_desc")
+                 for item in play_info.get("support_formats", []) if isinstance(item, dict)}
+        for item in formats:
+            if names.get(item.get("quality")):
+                item["format_note"] = names[item["quality"]]
+        available = {item.get("quality") for item in formats}
+        self._downloader.bilibili_restricted_qualities = [
+            {"quality": int(item["quality"]),
+             "label": str(item.get("new_description") or item.get("display_desc") or item["quality"]),
+             "requirement": "vip" if item.get("need_vip") else
+                            "login" if item.get("need_login") and not self.is_logged_in else "unavailable"}
+            for item in play_info.get("support_formats", [])
+            if isinstance(item, dict) and int_or_none(item.get("quality")) is not None
+            and item["quality"] not in available
+        ]
+        dash = play_info.get("dash") or {}
+        for source in (dash.get("video") or []) + (dash.get("audio") or []):
+            primary = source.get("baseUrl") or source.get("base_url")
+            candidates = [primary, *(source.get("backupUrl") or source.get("backup_url") or [])]
+            conventional = [value for value in candidates if isinstance(value, str)
+                            and video_network.matches(value, ("bilivideo.com", "bilivideo.cn"))
+                            and urlparse(value).scheme == "https" and urlparse(value).port in {None, 443}
+                            and not urlparse(value).username and not urlparse(value).password]
+            conventional.sort(key=lambda value: not (urlparse(value).hostname or "").startswith("upos-"))
+            if conventional:
+                for item in formats:
+                    if item.get("url") == primary:
+                        item["url"] = conventional[0]
+        return formats
+
+
+class BilibiliPublicApiIE(BilibiliFormatsMixin, BiliBiliIE):
     @classmethod
     def ie_key(cls):
         # Replace the normal extractor in place, including b23/AV redirects.
@@ -104,27 +138,10 @@ class BilibiliPublicApiIE(BiliBiliIE):
         if data.get("redirect_url") or (isinstance(rights, dict) and rights.get("is_stein_gate")):
             raise ExtractorError("此类 B站视频需使用原有网页解析", expected=True)
 
-        play = self._download_playinfo(bvid, cid, headers=headers, query={"try_look": 1})
+        play = self._download_playinfo(bvid, cid, headers=headers, query={"try_look": 1, "qn": 127, "fourk": 1})
         if not isinstance(play, dict):
             raise ExtractorError("B站播放接口未返回有效播放信息", expected=True)
         formats = self.extract_formats(play)
-        # Prefer the platform's conventional CDN backups over PCDN when supplied
-        # for the exact same DASH stream. Never manufacture or rewrite a URL.
-        dash = play.get("dash") or {}
-        sources = (dash.get("video") or []) + (dash.get("audio") or [])
-        for source in sources:
-            primary = source.get("baseUrl") or source.get("base_url")
-            backups = source.get("backupUrl") or source.get("backup_url") or []
-            candidates = [value for value in [primary, *backups] if isinstance(value, str)]
-            conventional = [value for value in candidates
-                            if video_network.matches(value, ("bilivideo.com", "bilivideo.cn"))
-                            and urlparse(value).scheme == "https" and urlparse(value).port in {None, 443}
-                            and not urlparse(value).username and not urlparse(value).password]
-            conventional.sort(key=lambda value: not (urlparse(value).hostname or "").startswith("upos-"))
-            if conventional:
-                for item in formats:
-                    if item.get("url") == primary:
-                        item["url"] = conventional[0]
         if not formats:
             raise ExtractorError("B站播放接口未返回可下载格式", expected=True)
         if any(item.get("fragments") for item in formats):
@@ -150,6 +167,53 @@ class BilibiliPublicApiIE(BiliBiliIE):
             "http_headers": {**headers, "Referer": webpage_url},
             "subtitles": self.extract_subtitles(bvid, cid, data.get("aid")),
         }
+
+
+class BilibiliBangumiApiIE(BilibiliFormatsMixin, BiliBiliBangumiIE):
+    @classmethod
+    def ie_key(cls):
+        return BiliBiliBangumiIE.ie_key()
+
+    def _real_extract(self, url):
+        episode_id = self._match_id(url)
+        headers = {"Referer": url, "Origin": "https://www.bilibili.com"}
+        payload = self._download_json(
+            "https://api.bilibili.com/pgc/player/web/v2/playurl", episode_id,
+            query={"ep_id": episode_id, "fnval": 12240, "fnver": 0, "qn": 127, "fourk": 1}, headers=headers)
+        if payload.get("code") != 0:
+            messages = {-10403: "该番剧需要登录或大会员权限，请检查 B站连接及会员状态。",
+                        -101: "B站登录状态已失效，请重新连接。", -404: "该番剧分集不存在。"}
+            raise BilibiliVideoError(messages.get(payload.get("code"), "B站番剧播放接口暂不可用，请稍后重试。"))
+        result = payload.get("result") or payload.get("data") or {}
+        play = result.get("video_info") or {}
+        detail = (result.get("play_check") or {}).get("play_detail")
+        if (result.get("play_video_type") in {"preview", "PLAY_PREVIEW"}
+                or detail == "PLAY_PREVIEW" or (isinstance(detail, dict) and detail.get("play_video_type") == "PLAY_PREVIEW")
+                or play.get("is_preview")):
+            raise BilibiliVideoError("当前账号仅能观看该番剧的试看内容，请确认完整观看权限。")
+        formats = self.extract_formats(play)
+        if not formats:
+            raise BilibiliVideoError("B站未返回该番剧的可用画质，请检查账号权限后重试。")
+        metadata = self._download_json("https://api.bilibili.com/pgc/view/web/season", episode_id,
+                                       query={"ep_id": episode_id}, headers=headers)
+        season = metadata.get("result") or {}
+        episodes = list(season.get("episodes") or [])
+        sections = season.get("section") or []
+        if isinstance(sections, dict):
+            sections = sections.get("section") or []
+        for section in sections:
+            episodes.extend(section.get("episodes") or [])
+        episode = next((item for item in episodes if str(item.get("id")) == episode_id), None)
+        if metadata.get("code") != 0 or episode is None:
+            raise BilibiliVideoError("B站番剧元数据与请求的分集不一致，已停止解析。")
+        return {"id": episode_id, "title": " ".join(str(episode.get(k) or "") for k in ("title", "long_title")).strip()
+                or season.get("title") or "B站番剧", "formats": formats,
+                "webpage_url": f"https://www.bilibili.com/bangumi/play/ep{episode_id}",
+                "thumbnail": episode.get("cover") or season.get("cover"),
+                "duration": float_or_none(play.get("timelength"), scale=1000),
+                "series": season.get("title"), "episode_id": episode_id,
+                "http_headers": headers,
+                "subtitles": self.extract_subtitles(episode_id, episode.get("cid"), aid=episode.get("aid"))}
 
 
 class PreparationError(Exception):
@@ -235,10 +299,18 @@ class GuardedResponse(Response):
 class GuardedYoutubeDL(BaseYoutubeDL):
     """Route extractor, manifest, key and segment requests through public URL checks."""
     def __init__(self, options=None, check=None, receive=None, **kwargs):
-        options = options or {}
+        options = dict(options or {})
+        self.bilibili_access = options.pop("bilibili_access", None)
+        if self.bilibili_access and isinstance(options.get("format"), str):
+            from backend.modules.video.bilibili_access import strict_format
+            options["format"] = strict_format("https://www.bilibili.com/", options["format"])
         check = check or (lambda: None)
         receive = receive or (lambda size: None)
-        self.check, self.receive = check, receive
+        def guarded_check():
+            check()
+            if self.bilibili_access:
+                self.bilibili_access.check()
+        self.check, self.receive = guarded_check, receive
         active_route = video_proxy._active.get()
         self.proxy_profile = dict(active_route) if active_route else None
         self.session = requests.Session()
@@ -248,6 +320,14 @@ class GuardedYoutubeDL(BaseYoutubeDL):
             self.session.proxies.update(http=options["proxy"], https=options["proxy"])
         self.responses = []
         super().__init__(options, **kwargs)
+        if self.bilibili_access:
+            for item in self.bilibili_access.cookies:
+                if (str(item.get("domain", "")).lstrip(".") != "bilibili.com" or item.get("path") != "/"
+                        or (item.get("expires") and item["expires"] <= time.time())):
+                    continue
+                self.cookiejar.set_cookie(requests.cookies.create_cookie(
+                    item["name"], item["value"], domain=item["domain"], path="/",
+                    secure=True, expires=int(item["expires"]) if item.get("expires") else None))
 
     def extract_info(self, url, *args, **kwargs):
         with video_proxy.scope(url) as route:
@@ -319,3 +399,4 @@ class YoutubeDL(GuardedYoutubeDL):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.add_info_extractor(BilibiliPublicApiIE())
+        self.add_info_extractor(BilibiliBangumiApiIE())

@@ -53,6 +53,63 @@ test('progress text reports actual low speeds and keeps unknown file sizes indet
   assert.doesNotMatch(progressText({ phase: 'transferring', bytes: 20, total: null, speed: 0, eta: null }), /%|剩余/)
 })
 
+test('video stream writes before source completion and validates before file close', async t => {
+  const { events, chunks } = setup(t)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let ended = false
+  const progress: any[] = []
+  let sent = false
+  globalThis.fetch = async (input, options) => {
+    const url = String(input)
+    if (url.endsWith('/plan')) {
+      assert.equal(JSON.parse(String(options?.body)).stream_video, true)
+      return Response.json({ download_id: 'id', mode: 'stream', destination: 'device', filename: 'video.mp4', url: '/content', fallback_url: '/content', state_url: '/state' })
+    }
+    if (url === '/state') return Response.json({ status: 'running', stream_status: ended ? 'verified' : 'running', source_bytes: ended ? '2097152' : '1048576', source_total: '2097152', source_speed: '65536', transferred_bytes: ended ? '2097152' : '0' })
+    if (url.endsWith('/complete')) { assert.equal(events.at(-1), 'close'); return Response.json({ status: 'completed' }) }
+    return new Response(new ReadableStream({ async pull(controller) {
+      if (!sent) { sent = true; controller.enqueue(new Uint8Array(1048576)); return }
+      await gate
+      ended = true
+      controller.enqueue(new Uint8Array(1048576))
+      controller.close()
+    } }))
+  }
+  const operation = downloadMedia({ url: 'https://example.com/video' }, { onProgress: value => progress.push(value) })
+  for (let i = 0; i < 10 && !chunks.length; i++) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(chunks.length, 1)
+  assert.equal(ended, false)
+  assert.equal(events.includes('close'), false)
+  assert.ok(progress.some(p => p.video && p.sourceSpeed === 65536 && p.percent === 50))
+  release()
+  assert.equal((await operation).status, 'saved')
+  assert.equal(events.at(-1), 'close')
+  assert.equal(activeDownloads.value.size, 0)
+})
+
+test('video speed names the source and never fabricates a total', () => {
+  const text = progressText({ video: true, phase: 'transferring', bytes: 1048576, total: null, speed: 10000000, sourceBytes: 2097152, sourceTotal: null, sourceSpeed: 32768, eta: null })
+  assert.match(text, /下载 32 KB\/s/)
+  assert.match(text, /已写入 1.0 MB/)
+  assert.doesNotMatch(text, /%|剩余|9.5 MB\/s/)
+})
+
+test('failed final stream validation cannot commit a video file', async t => {
+  const { events } = setup(t)
+  let ended = false
+  globalThis.fetch = async (input, options) => {
+    const url = String(input)
+    if (url.endsWith('/plan')) return Response.json({ download_id: 'id', mode: 'stream', destination: 'device', filename: 'video.mp4', url: '/content', fallback_url: '/content', state_url: '/state' })
+    if (url === '/state') return Response.json({ status: ended ? 'failed' : 'running', stream_status: ended ? 'failed' : 'running', error: 'source incomplete' })
+    if (url.endsWith('/complete')) return Response.json({ status: JSON.parse(String(options?.body)).status })
+    return new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(10)); controller.close(); ended = true } }))
+  }
+  await assert.rejects(downloadMedia({ url: 'https://example.com/video' }), /source incomplete/)
+  assert.equal(events.includes('close'), false)
+  assert.equal(events.includes('abort'), true)
+})
+
 test('prepared song names and visible progress never expose server task identifiers', async t => {
   setup(t)
   const seen: any[] = []
@@ -75,6 +132,31 @@ test('prepared song names and visible progress never expose server task identifi
   assert.equal(transferring.detail.total, 10)
   assert.ok(transferring.detail.speed > 0)
   assert.equal(activeDownloads.value.size, 0)
+})
+
+test('source download and merge details reach the tray without being replaced by generic preparation text', async t => {
+  setup(t)
+  const messages = ['正在下载视频 · 6.2 MiB/s · 90.0/1000.0 MiB · 剩余 147 秒',
+    '正在下载音频 · 1.2 MiB/s · 10.0/24.0 MiB · 剩余 12 秒', '下载完成，正在本地合并音视频']
+  for (const message of messages) {
+    const controller = new AbortController()
+    globalThis.fetch = async input => {
+      if (String(input).endsWith('/plan')) return Response.json({ download_id: 'id', mode: 'task', task_id: 'private-task', destination: 'device', filename: '视频.mp4' })
+      if (String(input).startsWith('/api/tasks/')) return Response.json({ status: 'running', progress: 9, message })
+      return Response.json({ status: 'cancelled' })
+    }
+    let observed = ''
+    await assert.rejects(downloadMedia({ url: 'https://example.com/video' }, {
+      controller,
+      onTask() {
+        observed = [...activeDownloads.value.values()][0]!.progress
+        queueMicrotask(() => controller.abort(new DOMException('cancelled', 'AbortError')))
+      },
+    }), { name: 'AbortError' })
+    assert.equal(observed, `${message}（9%）`)
+    assert.doesNotMatch(observed, /private-task|正在准备文件/)
+    assert.equal(activeDownloads.value.size, 0)
+  }
 })
 
 test('a rejected direct request uses the authenticated relay and commits matching bytes', async t => {

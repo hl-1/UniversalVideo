@@ -40,6 +40,10 @@ def _set_sniff_cache(url: str, response: video_schemas.ParseResponse) -> None:
     if accounts.principal.get():
         value = response.model_dump(exclude={"record_id"})
         ttl = video_cache.parse_ttl(value)
+        from backend.modules.video import bilibili_access
+        if access := bilibili_access.capture(url, verify=False):
+            access.check(force=True)
+            ttl = access.ttl(ttl)
         if ttl > 0:
             video_cache.put(video_cache.parse_key(url), value, ttl)
         return

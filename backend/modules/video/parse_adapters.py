@@ -19,7 +19,7 @@ def select(url, extractor):
         return Adapter((("browser", browser.parse_browser_sniffed_page),
                         ("public_api", douyin.parse_douyin_public),
                         ("extractor", extractor), ("html", sniffing.parse_sniffed_page)))
-    if is_bilibili_video_url(url):
+    if is_bilibili_video_url(url) or (urls._is_bilibili_url(url) and "/bangumi/play/ep" in url):
         # Its extractor already owns API/webpage fallback and exact part selection.
         return Adapter((("extractor", extractor),), definitive_extractor_error=True)
     return Adapter((("extractor", extractor), ("html", sniffing.parse_sniffed_page),

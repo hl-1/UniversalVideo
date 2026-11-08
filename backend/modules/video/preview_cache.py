@@ -55,10 +55,11 @@ def store(root: Path, source: Path, value: dict, selection: str):
                     page_hash=digest(value["referer"]), format_hash=digest(selection), size=size,
                     has_audio=value["has_audio"], duration=value["duration"], alternate=value["alternate"],
                     created_at=now, expires_at=min(value["expires_at"], now + TTL))
-    for name in ("access_scope", "source_platform", "route_revision"):
+    for name in ("access_scope", "source_platform", "route_revision", "credential_scope"):
         if name in value:
             metadata[name] = value[name]
-    identity = digest(json.dumps([metadata[key] for key in ("user_id", "parse_record_id", "page_hash", "format_hash")]))
+    identity = digest(json.dumps([metadata[key] for key in ("user_id", "parse_record_id", "page_hash", "format_hash")]
+                                 + [metadata.get("credential_scope")]))
     directory = root / "_cache" / identity
     shutil.rmtree(directory, ignore_errors=True)
     try:
@@ -76,9 +77,12 @@ def find(root: Path, uid: int, record_id: str, page: str, selection: str | None)
     from backend.infrastructure import platform_access, video_proxy
     platform_access.require(page)
     revision = video_proxy.profile()["revision"] if platform_access.platform(page) else None
+    from backend.modules.video import bilibili_access
+    access = bilibili_access.capture(page)
     candidates = [(directory, value) for directory, value in _entries(root)
                   if value["user_id"] == uid and value["parse_record_id"] == record_id
                   and value["page_hash"] == digest(page)
+                  and (access is None or value.get("credential_scope") == access.revision)
                   and (revision is None or value.get("route_revision") == revision)
                   and (not selection or value["format_hash"] == digest(selection))]
     return max(candidates, key=lambda item: item[1]["created_at"], default=None)

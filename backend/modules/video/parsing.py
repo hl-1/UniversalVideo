@@ -18,6 +18,7 @@ from backend.modules.video import thumbnails as video_thumbnails
 from backend.modules.video import urls as video_urls
 from backend.modules.video import parse_runtime
 from backend.modules.video import parse_adapters
+from backend.modules.video import bilibili_access
 
 
 def _ydl_base_options(url: str | None = None) -> dict[str, Any]:
@@ -43,6 +44,7 @@ def _ydl_base_options(url: str | None = None) -> dict[str, Any]:
     if paths.NODE_EXE and paths.NODE_EXE.is_file():
         options["js_runtimes"] = {"node": {"path": str(paths.NODE_EXE)}}
     if url and video_urls._is_bilibili_url(url):
+        options["bilibili_access"] = bilibili_access.capture(url)
         options["http_headers"].update(
             {
                 "Origin": "https://www.bilibili.com",
@@ -83,6 +85,9 @@ def _ydl_base_options(url: str | None = None) -> dict[str, Any]:
 
 
 def parse_video(url: str) -> video_schemas.ParseResponse:
+    if video_urls._is_bilibili_url(url) and bilibili_access.active.get() is None:
+        with bilibili_access.scope(url):
+            return parse_video(url)
     platform_access.require(url)
     if platform_access.platform(url) and video_proxy._active.get() is None:
         with video_proxy.scope(url):
@@ -126,6 +131,10 @@ def _extract_metadata(url):
     }
     with YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
+        restricted = getattr(ydl, "bilibili_restricted_qualities", [])
+    access = bilibili_access.active.get() if video_urls._is_bilibili_url(url) else None
+    if access:
+        access.check(force=True)
 
     if not isinstance(info, dict):
         raise HTTPException(status_code=422, detail="无法解析该链接，请换一个公开视频链接。")
@@ -137,4 +146,5 @@ def _extract_metadata(url):
         uploader=info.get("uploader") or info.get("channel"),
         webpage_url=info.get("webpage_url") or url,
         formats=video_formats._extract_formats(info),
+        bilibili_access={"mode": access.mode, "restricted_qualities": restricted} if access else None,
     )
