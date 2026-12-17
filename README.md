@@ -167,6 +167,9 @@ AI 总结使用 OpenAI 兼容接口。在项目根目录的统一配置文件 `.
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-4.1-mini
 LLM_API_KEY=replace-with-your-text-api-key
+# 可选：是否流式请求（默认 false）；是否开启深度思考（留空不发送该参数）
+LLM_STREAM=false
+LLM_ENABLE_THINKING=
 
 # 截图识别
 LLM_VISION_BASE_URL=https://api.openai.com/v1

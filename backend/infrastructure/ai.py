@@ -3,12 +3,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from backend.modules.accounts import service as accounts
 
 
-def load_config(modality: Literal["text", "vision", "speech"] = "text", *, legacy_path: Path | None = None) -> dict[str, str]:
+def _boolean_option(name: str, *, default: bool | None) -> bool | None:
+    raw = accounts.environment(name)
+    value = str(raw).strip().lower() if raw is not None else ""
+    if not value:
+        return default
+    if value in {"true", "1", "yes", "on"}:
+        return True
+    if value in {"false", "0", "no", "off"}:
+        return False
+    raise RuntimeError(f"{name} 只能配置为 true 或 false。")
+
+
+def load_config(modality: Literal["text", "vision", "speech"] = "text", *, legacy_path: Path | None = None) -> dict[str, Any]:
     prefix, variable, label = accounts.AI_GROUPS[modality]
     if accounts.principal.get():
         settings = accounts.settings()
@@ -37,4 +49,8 @@ def load_config(modality: Literal["text", "vision", "speech"] = "text", *, legac
         raise RuntimeError("AI 配置缺少 model。")
     if not config["base_url"]:
         raise RuntimeError(f"{label}配置缺少 base_url。")
+    if modality == "text":
+        # Request protocol switches live in configuration instead of model-name rules.
+        config["stream"] = _boolean_option("LLM_STREAM", default=False)
+        config["enable_thinking"] = _boolean_option("LLM_ENABLE_THINKING", default=None)
     return config

@@ -31,7 +31,8 @@ class Stream:
 
 
 class ModelRequestTests(unittest.TestCase):
-    config = {"base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V4-Flash", "api_key": "test"}
+    config = {"base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V4-Flash", "api_key": "test",
+              "stream": True, "enable_thinking": False}
 
     def setUp(self):
         self.events = []
@@ -41,7 +42,7 @@ class ModelRequestTests(unittest.TestCase):
     def client(self, *responses):
         return NS(chat=NS(completions=NS(create=Mock(side_effect=responses))), close=Mock())
 
-    def test_summary_and_json_map_both_disable_thinking_for_supported_model(self):
+    def test_summary_and_json_map_apply_configured_options(self):
         payload = json.dumps({"title": "主题", "nodes": [{"title": "要点", "summary": "字幕内容", "segment_ids": [0], "children": []}]})
         streams = [Stream([chunk("## 概览\n摘要"), chunk(finish="stop")]),
                    Stream([chunk(payload), chunk(finish="stop")])]
@@ -60,12 +61,21 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(client.chat.completions.create.call_args_list[1].kwargs["response_format"], {"type": "json_object"})
         self.assertTrue(all(stream.closed for stream in streams))
 
-    def test_other_services_and_unknown_models_keep_existing_protocol(self):
-        for config in [self.config | {"base_url": "https://api.openai.com/v1"},
-                       self.config | {"base_url": "https://api.siliconflow.cn.example.com/v1"},
-                       self.config | {"model": "other-model"}]:
-            self.assertEqual(summary._model_request_options(config), {})
-        self.assertFalse(summary._model_request_options(self.config | {"base_url": "https://api.siliconflow.com/v1"})["extra_body"]["enable_thinking"])
+    def test_request_options_follow_configuration_instead_of_model_rules(self):
+        base = {"base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "api_key": "test"}
+        self.assertEqual(summary._model_request_options(base), {})
+        self.assertEqual(summary._model_request_options(base | {"stream": False, "enable_thinking": ""}), {})
+        self.assertEqual(summary._model_request_options(base | {"stream": True}),
+                         {"stream": True, "stream_options": {"include_usage": True}})
+        for model, base_url in [("any-model", "https://api.openai.com/v1"), ("deepseek-ai/DeepSeek-V4-Flash", "https://any.example/v1")]:
+            config = base | {"model": model, "base_url": base_url, "stream": True, "enable_thinking": False}
+            self.assertEqual(summary._model_request_options(config),
+                             {"extra_body": {"enable_thinking": False}, "stream": True,
+                              "stream_options": {"include_usage": True}})
+            self.assertEqual(summary._model_request_options(config | {"enable_thinking": True} | {"stream": False}),
+                             {"extra_body": {"enable_thinking": True}})
+        self.assertEqual(summary._model_request_options(base | {"enable_thinking": "false"})["extra_body"],
+                         {"enable_thinking": False})
 
     def test_stream_records_first_output_first_content_and_usage_without_reasoning_text(self):
         clock = [0.0]

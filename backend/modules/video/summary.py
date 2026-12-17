@@ -47,18 +47,23 @@ def _summary_source_label(source: str) -> str:
     return "自动字幕"
 
 
-def _load_ai_config() -> dict[str, str]:
+def _load_ai_config() -> dict[str, Any]:
     return generation.text_config.get() or ai.load_config("text", legacy_path=paths.AI_CONFIG_PATH)
 
 
-def _model_request_options(config: dict[str, str]) -> dict[str, Any]:
-    host = (urlparse(config.get("base_url", "")).hostname or "").lower()
-    if host in {"api.siliconflow.cn", "api.siliconflow.com"} and config.get("model") in {
-        "deepseek-ai/DeepSeek-V4-Flash", "Pro/deepseek-ai/DeepSeek-V4",
-    }:
-        return {"extra_body": {"enable_thinking": False}, "stream": True,
-                "stream_options": {"include_usage": True}}
-    return {}
+def _option_enabled(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"})
+
+
+def _model_request_options(config: dict[str, Any]) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    thinking = config.get("enable_thinking")
+    if thinking not in (None, ""):
+        options["extra_body"] = {"enable_thinking": _option_enabled(thinking)}
+    if _option_enabled(config.get("stream")):
+        options["stream"] = True
+        options["stream_options"] = {"include_usage": True}
+    return options
 
 
 class _IncompleteModelStream(RuntimeError):

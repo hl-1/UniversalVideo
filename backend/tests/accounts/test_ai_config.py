@@ -46,7 +46,8 @@ class AiConfigTests(unittest.TestCase):
     def test_local_key_is_literal_and_unauthenticated_summary_uses_it(self):
         self.write_local()
         config = video_summary._load_ai_config()
-        self.assertEqual(config, {"base_url": "https://local.example/v1", "api_key": "literal-${SECRET}#key", "model": "local-model"})
+        self.assertEqual(config, {"base_url": "https://local.example/v1", "api_key": "literal-${SECRET}#key", "model": "local-model",
+                                  "stream": False, "enable_thinking": None})
 
     def test_process_environment_overrides_local_file(self):
         self.write_local()
@@ -90,7 +91,8 @@ class AiConfigTests(unittest.TestCase):
         configured = {"ai_base_url": "https://admin.example/v1", "ai_api_key": "admin-key", "ai_model": "admin-model"}
         self.cursor.fetchone.return_value = {"config": json.dumps(configured)}
         accounts.principal.set(accounts.Principal(1, "admin", "super_admin"))
-        self.assertEqual(video_summary._load_ai_config(), {"base_url": "https://local.example/v1", "api_key": "literal-${SECRET}#key", "model": "local-model"})
+        self.assertEqual(video_summary._load_ai_config(), {"base_url": "https://local.example/v1", "api_key": "literal-${SECRET}#key", "model": "local-model",
+                                                          "stream": False, "enable_thinking": None})
 
     def write_independent_local(self):
         self.local.write_text("\n".join(
@@ -105,8 +107,30 @@ class AiConfigTests(unittest.TestCase):
             accounts.principal.set(accounts.Principal(1, "admin", "super_admin") if authenticated else None)
             for modality in accounts.AI_GROUPS:
                 with self.subTest(authenticated=authenticated, modality=modality):
-                    self.assertEqual(ai.load_config(modality), {"base_url": f"https://{modality}.example/v1",
-                                     "model": f"{modality}-model", "api_key": f"{modality}-api_key"})
+                    expected = {"base_url": f"https://{modality}.example/v1",
+                                "model": f"{modality}-model", "api_key": f"{modality}-api_key"}
+                    if modality == "text":
+                        expected |= {"stream": False, "enable_thinking": None}
+                    self.assertEqual(ai.load_config(modality), expected)
+
+    def test_text_request_protocol_options_come_from_environment_or_local_file(self):
+        self.write_local()
+        self.local.write_text(self.local.read_text() + 'LLM_STREAM="true"\nLLM_ENABLE_THINKING="false"\n', encoding="utf-8")
+        config = ai.load_config("text")
+        self.assertIs(config["stream"], True)
+        self.assertIs(config["enable_thinking"], False)
+        with patch.dict(accounts.os.environ, {"LLM_VISION_MODEL": "vision-model"}):
+            self.assertIsNone(ai.load_config("vision").get("stream"))
+        with patch.dict(accounts.os.environ, {"LLM_STREAM": "off", "LLM_ENABLE_THINKING": "yes"}):
+            config = ai.load_config("text")
+        self.assertIs(config["stream"], False)
+        self.assertIs(config["enable_thinking"], True)
+        with patch.dict(accounts.os.environ, {"LLM_STREAM": "sometimes"}):
+            with self.assertRaisesRegex(RuntimeError, "LLM_STREAM"):
+                ai.load_config("text")
+        with patch.dict(accounts.os.environ, {"LLM_ENABLE_THINKING": "maybe"}):
+            with self.assertRaisesRegex(RuntimeError, "LLM_ENABLE_THINKING"):
+                ai.load_config("text")
 
     def test_vision_and_speech_work_without_a_text_api_key(self):
         self.write_independent_local()
@@ -226,7 +250,7 @@ class AiConfigTests(unittest.TestCase):
     def test_legacy_json_configuration_still_works_without_local_key(self):
         legacy = {"base_url": "https://legacy.example/v1", "api_key": "legacy-key", "model": "legacy-model"}
         self.legacy.write_text(json.dumps(legacy), encoding="utf-8")
-        self.assertEqual(video_summary._load_ai_config(), legacy)
+        self.assertEqual(video_summary._load_ai_config(), legacy | {"stream": False, "enable_thinking": None})
 
     def test_no_local_key_preserves_unconfigured_state(self):
         self.assertEqual(accounts.settings()["ai_api_key"], "")
