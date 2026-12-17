@@ -1,5 +1,7 @@
 import asyncio
 import io
+import os
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +22,86 @@ from fastapi.testclient import TestClient
 from backend.core import paths
 from backend.modules.video import preview, preview_assets as assets, preview_streams as streams
 from backend.modules.video import preview_sources as sources
+
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX FIFO required')
+class LocalPipeTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        directory = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.cancelled, self.blocked = threading.Event(), threading.Event()
+        self.pipe = streams.LocalPipe(Path(directory), 'backpressure', self.check)
+        self.stack.callback(self.pipe.close)
+        self.reader = os.open(self.pipe.path, os.O_RDONLY | os.O_NONBLOCK)
+        self.stack.callback(os.close, self.reader)
+        self.errors, self.worker = [], None
+        write = os.write
+
+        def observe_write(handle, data):
+            try:
+                return write(handle, data)
+            except BlockingIOError:
+                self.blocked.set()
+                raise
+
+        self.stack.enter_context(patch.object(streams.os, 'write', side_effect=observe_write))
+        self.stack.callback(self.stop)
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise RuntimeError('pipe cancelled')
+
+    def start(self, chunks):
+        def send():
+            try:
+                self.pipe.send(chunks)
+            except Exception as exc:
+                self.errors.append(exc)
+        self.worker = threading.Thread(target=send, daemon=True)
+        self.worker.start()
+        self.assertTrue(self.blocked.wait(1), 'producer did not reach pipe backpressure')
+
+    def stop(self):
+        self.cancelled.set()
+        if self.worker:
+            self.worker.join(1)
+            self.assertFalse(self.worker.is_alive(), 'pipe producer did not stop')
+
+    def test_full_pipe_resumes_as_the_reader_drains(self):
+        chunks = [index.to_bytes(2, 'big') * 32768 for index in range(128)]
+        expected = b''.join(chunks)
+        self.start(chunks)
+        received, deadline = bytearray(), time.monotonic() + 3
+        with selectors.DefaultSelector() as readable:
+            readable.register(self.reader, selectors.EVENT_READ)
+            while len(received) < len(expected) and time.monotonic() < deadline:
+                if not readable.select(timeout=.05):
+                    continue
+                try:
+                    chunk = os.read(self.reader, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                received.extend(chunk)
+        self.worker.join(.5)
+        self.assertFalse(self.worker.is_alive(), 'ready pipe was throttled by producer waits')
+        self.assertEqual(self.errors, [])
+        self.assertEqual(received, expected)
+        self.assertIsNone(self.pipe.handle)
+        self.assertFalse(Path(self.pipe.path).exists())
+
+    def test_cancellation_stops_a_full_pipe_without_reader_progress(self):
+        self.start([b'x' * (4 * 1024 * 1024)])
+        self.cancelled.set()
+        self.worker.join(.5)
+        self.assertFalse(self.worker.is_alive(), 'blocked producer ignored cancellation')
+        self.assertEqual(len(self.errors), 1)
+        self.assertIsInstance(self.errors[0], RuntimeError)
+        self.assertEqual(str(self.errors[0]), 'pipe cancelled')
+        self.assertIsNone(self.pipe.handle)
+        self.assertFalse(Path(self.pipe.path).exists())
 
 
 class PreviewDiskUsageTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-import { computed, reactive, ref, type Ref } from 'vue'
+import { computed, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import { extractHttpUrl } from '../../shared/utils/downloadInput.ts'
 import { readApiError } from '../../shared/api/client.ts'
 import { safeFilename } from './format.ts'
@@ -6,6 +6,7 @@ import { saveResponseToFile, waitForFileSave } from './fileSave.ts'
 import { downloadFilename, downloadMedia, nativeDownload, progressText, saveMessage as deliveryMessage, type DownloadProgress } from '../../shared/downloads.ts'
 import { downloadedPreviewUrl } from './videoPreview.ts'
 import type { ParseResult, TaskResult, FilePickerHandle } from './types'
+import { authorizeVideoHandle, resumeProgress, videoResumeKey, videoResumeStore, VideoDownloadDetached, type VideoCheckpoint, type VideoDownloadState, type VideoResumeControls } from './videoResume.ts'
 
 type DownloadContext = {
   url: Ref<string>
@@ -24,6 +25,7 @@ type DownloadContext = {
   prepareFormats: () => Promise<boolean>
   suggestedExtension: () => string
   refreshTaskReferences: () => Promise<void>
+  resumeScope?: () => { uid: string; device: string }
 }
 
 export function useVideoDownload(context: DownloadContext) {
@@ -60,6 +62,64 @@ export function useVideoDownload(context: DownloadContext) {
   const saveProgress = ref('')
   const downloadProgress = ref<DownloadProgress | null>(null)
   const downloadDestination = ref<'device' | 'library'>('device')
+  const downloadState = ref<VideoDownloadState>('idle')
+  const downloadControlBusy = ref(false)
+  const controls = shallowRef<VideoResumeControls | null>(null)
+  const restoredCheckpoint = shallowRef<VideoCheckpoint | null>(null)
+  let restoreRevision = 0
+  const canPauseDownload = computed(() => Boolean(controls.value && downloadState.value === 'running'))
+  const canResumeDownload = computed(() => Boolean((controls.value || restoredCheckpoint.value) && ['paused', 'retryable'].includes(downloadState.value)))
+  const canRestartDownload = computed(() => Boolean((controls.value || restoredCheckpoint.value) && !['completed', 'cancelled'].includes(downloadState.value)))
+  const checkpointKey = () => {
+    const scope = context.resumeScope?.()
+    return scope?.uid && activeRecordId.value ? videoResumeKey(scope.uid, scope.device, activeRecordId.value) : ''
+  }
+  watch(() => [checkpointKey(), parseResult.value?.webpage_url], async () => {
+    const revision = ++restoreRevision, key = checkpointKey()
+    if (!key || !parseResult.value || activeSave || typeof indexedDB === 'undefined') return
+    try {
+      const checkpoint = await videoResumeStore.get(key)
+      if (!checkpoint || revision !== restoreRevision || activeSave || key !== checkpointKey()) return
+      restoredCheckpoint.value = checkpoint
+      downloadState.value = checkpoint.state.status === 'retryable' ? 'retryable' : 'paused'
+      downloadProgress.value = resumeProgress(checkpoint.state, checkpoint.bytes, downloadState.value, '检测到未完成下载，可继续保存到原文件')
+      saveProgress.value = progressText(downloadProgress.value)
+      task.value = { task_id: checkpoint.plan.download_id, status: 'running', progress: downloadProgress.value.percent || 0,
+        message: '检测到未完成下载，可继续保存到原文件', filename: checkpoint.plan.filename, destination: 'device' }
+    } catch { /* Ordinary downloading remains available if browser storage is disabled. */ }
+  }, { immediate: true, flush: 'post' })
+
+  async function runControl(operation: (() => Promise<void>) | undefined) {
+    if (!operation || downloadControlBusy.value) return
+    errorMessage.value = ''
+    try { await operation() }
+    catch (error) { errorMessage.value = error instanceof Error ? error.message : '下载操作失败，请重试。' }
+  }
+  const pauseDownload = () => runControl(controls.value?.pause)
+  async function resumeDownload() {
+    if (controls.value) return runControl(controls.value.resume)
+    const checkpoint = restoredCheckpoint.value
+    if (!checkpoint || downloadControlBusy.value) return
+    downloadControlBusy.value = true
+    try { await authorizeVideoHandle(checkpoint.handle) }
+    catch (error) { errorMessage.value = error instanceof Error ? error.message : '需要重新授权原文件。'; return }
+    finally { downloadControlBusy.value = false }
+    await runDownload(checkpoint)
+  }
+  async function restartDownload() {
+    if (controls.value) return runControl(controls.value.restart)
+    const checkpoint = restoredCheckpoint.value
+    if (!checkpoint || downloadControlBusy.value) return
+    downloadControlBusy.value = true
+    try {
+      await authorizeVideoHandle(checkpoint.handle)
+      await fetch(checkpoint.plan.control_url!, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cancel', generation: checkpoint.generation }) }).catch(() => {})
+      await videoResumeStore.delete(checkpoint.key)
+      restoredCheckpoint.value = null; task.value = null
+      await runDownload(undefined, checkpoint)
+    } catch (error) { errorMessage.value = error instanceof Error ? error.message : '重新下载失败。' }
+    finally { downloadControlBusy.value = false }
+  }
 
   async function chooseSaveHandle(file?: TaskResult) {
     if (!window.showSaveFilePicker) return null
@@ -80,12 +140,18 @@ export function useVideoDownload(context: DownloadContext) {
   }
 
   async function startDownload() {
-    const target = parseResult.value?.webpage_url || extractHttpUrl(url.value)
-    if (!target || loadingDownload.value || savingFile.value || ['pending', 'running'].includes(task.value?.status || '')) return
+    await runDownload()
+  }
+
+  async function runDownload(checkpoint?: VideoCheckpoint, restart?: VideoCheckpoint) {
+    const target = checkpoint?.request.url || restart?.request.url || parseResult.value?.webpage_url || extractHttpUrl(url.value)
+    if (!target || loadingDownload.value || savingFile.value || (!checkpoint && ['pending', 'running'].includes(task.value?.status || ''))) return
     const revision = revisions.record
     const recordId = activeRecordId.value
     errorMessage.value = ''
     saveMessage.value = ''
+    downloadState.value = 'running'
+    controls.value = null
     loadingDownload.value = true
     stopPolling()
     saveHandle.value = null
@@ -96,16 +162,21 @@ export function useVideoDownload(context: DownloadContext) {
     activeSave = controller
     try {
       // The picker must run during the click, before format refresh or parsing.
-      const handle = downloadDestination.value === 'device' ? await chooseSaveHandle() : null
+      const handle = checkpoint?.handle || restart?.handle || (downloadDestination.value === 'device' ? await chooseSaveHandle() : null)
       savingFile.value = downloadDestination.value === 'device'
       task.value = { task_id: `local-${Date.now()}`, status: 'running', progress: 0, message: '正在准备下载', destination: downloadDestination.value }
       downloadProgress.value = { phase: 'preparing', bytes: 0, total: null, speed: 0, eta: null, video: true }
       saveProgress.value = progressText(downloadProgress.value)
-      if (!await prepareFormats() || revision !== revisions.record) return
+      if ((!checkpoint && !restart && !await prepareFormats()) || revision !== revisions.record) return
       controller.signal.throwIfAborted()
-      const result = await downloadMedia({ url: target, title: parseResult.value?.title, format_id: selectedFormat.value || undefined,
-        parse_record_id: recordId || undefined, destination: downloadDestination.value }, {
-        handle, controller,
+      const request = checkpoint?.request || restart?.request || { url: target, title: parseResult.value?.title, format_id: selectedFormat.value || undefined,
+        parse_record_id: recordId || undefined, destination: downloadDestination.value }
+      const result = await downloadMedia(request, {
+        handle, controller, resumeKey: checkpoint?.key || restart?.key || checkpointKey(), resumeCheckpoint: checkpoint,
+        preparedPlan: checkpoint?.plan,
+        onResumeControls(value) { if (revision === revisions.record) controls.value = value },
+        onResumeState(value, busy) { if (revision === revisions.record) { downloadState.value = value; downloadControlBusy.value = busy } },
+        onResumeCheckpoint(value) { if (revision === revisions.record) restoredCheckpoint.value = value },
         onTask(data) {
           if (revision !== revisions.record) return
           task.value = data
@@ -124,13 +195,16 @@ export function useVideoDownload(context: DownloadContext) {
         message: deliveryMessage(result), filename: result.plan.filename, destination: downloadDestination.value,
         download_url: result.status === 'library' ? result.plan.url : undefined }
       if (result.status === 'saved') savedTasks.add(task.value.task_id)
+      restoredCheckpoint.value = null; downloadState.value = 'completed'
       saveMessage.value = deliveryMessage(result)
       void refreshTaskReferences().catch(() => {})
     } catch (error) {
+      if (error instanceof VideoDownloadDetached) return
       if (revision === revisions.record && !(error instanceof DOMException && error.name === 'AbortError')) {
         errorMessage.value = error instanceof Error ? error.message : '下载失败。'
+        downloadState.value = 'failed'
         if (task.value) { task.value.status = 'failed'; task.value.error = errorMessage.value }
-      } else if (task.value && revision === revisions.record) { task.value.status = 'cancelled'; task.value.message = '下载已取消' }
+      } else if (task.value && revision === revisions.record) { task.value.status = 'cancelled'; task.value.message = '下载已取消'; downloadState.value = 'cancelled' }
     } finally {
       if (activeSave === controller) activeSave = null
       if (revision === revisions.record) { loadingDownload.value = false; savingFile.value = false; saveProgress.value = ''; downloadProgress.value = null }
@@ -150,7 +224,7 @@ export function useVideoDownload(context: DownloadContext) {
   }
 
   async function pollTask(taskId: string, polling = pollingRevision) {
-    if (polling !== pollingRevision || activePoll?.revision === polling) return
+    if (polling !== pollingRevision || activePoll?.revision === polling || restoredCheckpoint.value || controls.value) return
     const request = { revision: polling, taskId }
     activePoll = request
     const revision = revisions.record
@@ -158,7 +232,7 @@ export function useVideoDownload(context: DownloadContext) {
       const response = await fetch(`/api/tasks/${taskId}`)
       if (!response.ok) throw new Error(await readApiError(response))
       const data = await response.json()
-      if (polling !== pollingRevision || revision !== revisions.record || (task.value && task.value.task_id !== taskId)) return
+      if (polling !== pollingRevision || revision !== revisions.record || restoredCheckpoint.value || controls.value || (task.value && task.value.task_id !== taskId)) return
       task.value = data
       if (['finished', 'failed', 'cancelled'].includes(task.value?.status || '')) {
         stopPolling()
@@ -239,6 +313,17 @@ export function useVideoDownload(context: DownloadContext) {
   }
 
   function cancelSave() {
+    if (controls.value) { void runControl(controls.value.cancel); return }
+    if (restoredCheckpoint.value && !activeSave) {
+      const checkpoint = restoredCheckpoint.value
+      restoredCheckpoint.value = null
+      void videoResumeStore.delete(checkpoint.key).catch(() => {})
+      void fetch(checkpoint.plan.control_url!, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel', generation: checkpoint.generation }) }).catch(() => {})
+      downloadState.value = 'cancelled'; downloadProgress.value = null; saveProgress.value = ''
+      if (task.value) { task.value.status = 'cancelled'; task.value.message = '下载已取消' }
+      return
+    }
     if (!activeSave) return
     activeSave.abort(new DOMException('保存已取消', 'AbortError'))
     saveMessage.value = '已取消本次保存，可直接重试另存为。'
@@ -254,13 +339,21 @@ export function useVideoDownload(context: DownloadContext) {
 
   function resetDownload() {
     stopPolling()
-    activeSave?.abort(new DOMException('已切换视频', 'AbortError'))
+    if (controls.value) {
+      void controls.value.detach().catch(() => {})
+    } else activeSave?.abort(new DOMException('已切换视频', 'AbortError'))
     activeSave = null
     savingFile.value = false
     saveProgress.value = ''
     downloadProgress.value = null
+    controls.value = null
+    restoredCheckpoint.value = null
+    downloadState.value = 'idle'
+    downloadControlBusy.value = false
+    restoreRevision++
     saveHandle.value = null
   }
 
-  return { chooseSaveHandle, startDownload, startPolling, pollTask, saveFinishedFile, stopPolling, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination }
+  return { chooseSaveHandle, startDownload, startPolling, pollTask, saveFinishedFile, stopPolling, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination,
+    downloadState, downloadControlBusy, canPauseDownload, canResumeDownload, canRestartDownload, pauseDownload, resumeDownload, restartDownload }
 }

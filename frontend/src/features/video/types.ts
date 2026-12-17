@@ -68,15 +68,17 @@ export type SummaryTaskResult = {
 
 export type FilePickerWritable = {
   write(data: Blob | Uint8Array<ArrayBuffer>): Promise<void>
+  seek?(position: number): Promise<void>
+  truncate?(size: number): Promise<void>
   close(): Promise<void>
   abort?(): Promise<void>
 }
 
 export type FilePickerHandle = {
   getFile?: () => Promise<File>
-  queryPermission?: (options: { mode: 'read' }) => Promise<PermissionState>
-  requestPermission?: (options: { mode: 'read' }) => Promise<PermissionState>
-  createWritable(): Promise<FilePickerWritable>
+  queryPermission?: (options: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+  requestPermission?: (options: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+  createWritable(options?: { keepExistingData?: boolean }): Promise<FilePickerWritable>
 }
 
 declare global {

@@ -22,7 +22,10 @@ const {
   browserBusy,
   browserSession,
   canDownload,
+  canPauseDownload,
   downloadDestination,
+  canResumeDownload,
+  canRestartDownload,
   canPreview,
   canSummarize,
   cancelSave,
@@ -34,6 +37,8 @@ const {
   errorMessage,
   fileSaved,
   downloadProgress,
+  downloadState,
+  downloadControlBusy,
   handlePreviewError,
   handlePreviewReady,
   handlePreviewFirstFrame,
@@ -56,6 +61,7 @@ const {
   openVideoRecord,
   parseResult,
   parseVideo,
+  pauseDownload,
   previewError,
   previewMessage,
   previewNotice,
@@ -71,6 +77,8 @@ const {
   renderedMindMap,
   reparseHistory,
   resetPreview,
+  resumeDownload,
+  restartDownload,
   retryVerifiedVideo,
   saveFinishedFile,
   saveMessage,
@@ -103,6 +111,24 @@ const {
   videoWorkspace,
   viewSaveStatus,
 } = useVideoWorkspace(returnMusicCenter, () => emit('activate'))
+
+// 暂停和刷新恢复后仍保留进度卡片，保存完成由服务端确认决定。
+const showingDownloadProgress = computed(() => savingFile.value || Boolean(downloadProgress.value
+  && ['running', 'paused', 'retryable', 'verifying', 'failed'].includes(downloadState.value)))
+const downloadTaskTitle = computed(() => {
+  if (downloadState.value === 'paused') return '已暂停'
+  if (downloadState.value === 'retryable') return '下载中断，可继续'
+  if (downloadState.value === 'failed') return '下载无法继续，请重新下载'
+  if (showingDownloadProgress.value) return downloadProgress.value?.phase === 'preparing' ? '准备下载'
+    : downloadState.value === 'verifying' || downloadProgress.value?.phase === 'closing' ? '下载完成，正在校验并保存' : '下载并保存'
+  if (task.value?.status === 'finished') return fileSaved.value ? '已保存到本机'
+    : task.value.message?.includes('已交给浏览器') ? '已交给浏览器下载' : '视频文件已就绪'
+  return task.value?.status === 'failed' ? '下载失败' : task.value?.status === 'cancelled' ? '已取消' : '任务进行中'
+})
+const downloadTaskMessage = computed(() => {
+  if (['paused', 'retryable', 'failed'].includes(downloadState.value)) return downloadProgress.value?.message || saveProgress.value || task.value?.message
+  return showingDownloadProgress.value ? saveProgress.value : fileSaved.value ? '已保存到你选择的位置。' : task.value?.message
+})
 
 const qualityMenuOpen = ref(false)
 const qualityMenuAbove = ref(false)
@@ -416,25 +442,30 @@ defineExpose({ open })
           </div>
 
           <div v-if="task" class="task-card" :class="`tone-${taskTone}`">
-            <ol v-if="savingFile" class="download-stages" aria-label="下载阶段">
+            <ol v-if="showingDownloadProgress" class="download-stages" aria-label="下载阶段">
               <li :class="{ active: downloadProgress?.phase === 'preparing', done: downloadProgress?.phase !== 'preparing' }"><span>{{ downloadProgress?.phase === 'preparing' ? '1' : '✓' }}</span>准备下载</li>
               <li :class="{ active: downloadProgress?.phase !== 'preparing' }"><span>2</span>下载并保存</li>
             </ol>
             <div class="task-head">
-              <span>{{ savingFile ? (downloadProgress?.phase === 'preparing' ? '准备下载' : downloadProgress?.phase === 'closing' ? '正在完成写入' : '下载并保存') : task.status === 'finished' ? (fileSaved ? '已保存到本机' : task.message?.includes('已交给浏览器') ? '已交给浏览器下载' : '视频文件已就绪') : task.status === 'failed' ? '下载失败' : task.status === 'cancelled' ? '已取消' : '任务进行中' }}</span>
-              <strong v-if="!savingFile || downloadProgress?.percent != null">{{ Math.round(savingFile ? downloadProgress?.percent || 0 : task.progress) }}%</strong>
+              <span>{{ downloadTaskTitle }}</span>
+              <strong v-if="!showingDownloadProgress || downloadProgress?.percent != null">{{ showingDownloadProgress ? '已下载 ' : '' }}{{ Math.round(showingDownloadProgress ? downloadProgress?.percent || 0 : task.progress) }}%</strong>
             </div>
-            <progress v-if="savingFile" class="download-progress" :value="downloadProgress?.percent ?? undefined" max="100" aria-label="下载并保存进度" />
+            <progress v-if="showingDownloadProgress" class="download-progress" :value="downloadProgress?.percent ?? undefined" max="100" aria-label="视频下载进度" />
             <div v-else class="progress-track">
               <span :style="{ width: `${Math.max(4, task.progress)}%` }"></span>
             </div>
-            <p aria-live="polite">{{ task.error || (savingFile ? saveProgress : fileSaved ? '已保存到你选择的位置。' : task.message) }}</p>
-            <button v-if="task.download_url" class="download-link" :disabled="savingFile || fileSaved" @click="saveFinishedFile()">
-              {{ savingFile ? '保存中' : fileSaved ? '已保存' : '另存为' }}
-            </button>
-            <button v-if="fileSaved && !savingFile" class="secondary-action compact" @click="saveFinishedFile()">再次另存为</button>
-            <button v-if="savingFile" class="secondary-action compact" @click="cancelSave">取消下载</button>
-            <a v-if="task.status === 'finished' && task.filename && task.destination !== 'device'" class="secondary-action compact watermark-entry" href="#watermark"><Eraser :size="16" aria-hidden="true" />去水印</a>
+            <p aria-live="polite">{{ task.error || downloadTaskMessage }}</p>
+            <div class="download-actions">
+              <button v-if="task.download_url" class="download-link" :disabled="showingDownloadProgress || fileSaved" @click="saveFinishedFile()">
+                {{ showingDownloadProgress ? '保存中' : fileSaved ? '已保存' : '另存为' }}
+              </button>
+              <button v-if="fileSaved && !savingFile" class="secondary-action compact" @click="saveFinishedFile()">再次另存为</button>
+              <button v-if="canPauseDownload" class="secondary-action compact" :disabled="downloadControlBusy" @click="pauseDownload">暂停下载</button>
+              <button v-if="canResumeDownload" class="secondary-action compact" :disabled="downloadControlBusy" @click="resumeDownload">继续下载</button>
+              <button v-if="canRestartDownload" class="secondary-action compact" :disabled="downloadControlBusy" @click="restartDownload">重新下载</button>
+              <button v-if="showingDownloadProgress" class="secondary-action compact" :disabled="downloadControlBusy" @click="cancelSave">取消下载</button>
+              <a v-if="task.status === 'finished' && task.filename && task.destination !== 'device'" class="secondary-action compact watermark-entry" href="#watermark"><Eraser :size="16" aria-hidden="true" />去水印</a>
+            </div>
           </div>
           </div>
           </div>
@@ -473,6 +504,12 @@ defineExpose({ open })
 .download-stages li.active span { color: #fff; background: #176bba; border-color: #176bba; }
 .download-stages li.done { color: #15803d; }
 .download-progress { display: block; width: 100%; height: 8px; margin: 12px 0; accent-color: #176bba; }
+.task-card .task-head { flex-wrap: wrap; gap: 6px 14px; }
+.task-card .task-head > span { min-width: 0; overflow-wrap: anywhere; }
+.task-card .task-head > strong { white-space: nowrap; }
+.download-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.download-actions > * { margin: 0; }
+.download-actions button:disabled { cursor: wait; opacity: .6; }
 .bili-binding { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; font-size: 12px; color: #64748b; }
 .bili-binding button { border: 0; background: transparent; padding: 5px 0; font: inherit; color: #4268d9; cursor: pointer; }
 .bili-binding small { width: 100%; overflow-wrap: anywhere; color: #64748b; }

@@ -9,51 +9,157 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import HTTPException
+import requests
 
 from backend.core import paths, storage
-from backend.infrastructure import runtime, video_network, video_proxy
+from backend.infrastructure import runtime, video_network, video_proxy, video_transfer
 from backend.infrastructure.ytdlp import PreparationError
 from backend.modules.video import bilibili_access, preview_streams
 
 
+RANGE_BLOCK = 2 * 1024 * 1024
+RANGE_THRESHOLD = 16 * 1024 * 1024
+CONNECTIONS = 4
+
+
 class Input(preview_streams.RemoteMP4):
-    def __init__(self, page, member, check):
-        super().__init__(SimpleNamespace(value={"referer": page}), member["url"], check, lambda size: None)
-        self.member, self.response = member, None
+    def __init__(self, page, member, check, receive=None):
+        super().__init__(SimpleNamespace(value={"referer": page}), member["url"], check, receive or (lambda size: None))
+        self.member, self.connections = member, 1
+        self.validator = None
+        self._lock, self._closed = threading.Lock(), threading.Event()
+        self._responses = {}
+
+    def checkpoint(self):
+        if self._closed.is_set():
+            raise RuntimeError("下载已停止。")
+        self.check()
+
+    def release(self, response):
+        with self._lock:
+            owned = self._responses.pop(id(response), None)
+        if owned is not None:
+            owned.close()
 
     def open(self, start, end):
-        self.check()
-        headers = self.member.get("headers", {}) | {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
-        validator = self.member.get("etag") or self.member.get("last_modified")
-        if validator and not validator.startswith("W/"):
-            headers["If-Range"] = validator
+        self.checkpoint()
+        with self._lock:
+            headers = {key: value for key, value in self.member.get("headers", {}).items()
+                       if key.lower() not in {"range", "if-range", "accept-encoding"}}
+            headers |= {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+            validator = self.validator[1] if self.validator else self.member.get("etag")
+            if validator and not validator.startswith("W/"):
+                headers["If-Range"] = validator
         response = video_network.get(self.url, referer=self.job.value["referer"],
             headers=headers,
             stream=True, timeout=(5, 5))
-        self.response = response
         match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-        if (response.status_code != 206 or not match or int(match[1]) != start
-                or int(match[2]) != min(end, int(match[3]) - 1)
-                or (self.total is not None and self.total != int(match[3]))
-                or (self.member.get("total") and self.member["total"] != int(match[3]))
-                or any(self.member.get(key) and self.member[key] != response.headers.get(header)
-                       for key, header in (("etag", "ETag"), ("last_modified", "Last-Modified")))):
+        with self._lock:
+            closed = self._closed.is_set()
+            valid = (not closed and response.status_code == 206 and match and int(match[1]) == start
+                and int(match[2]) == min(end, int(match[3]) - 1)
+                and (self.total is None or self.total == int(match[3]))
+                and (not self.member.get("total") or self.member["total"] == int(match[3]))
+                and response.headers.get("Content-Encoding", "identity").lower() in {"", "identity"}
+                and all(not self.member.get(key) or self.member[key] == response.headers.get(header)
+                        for key, header in (("etag", "ETag"), ("last_modified", "Last-Modified"))))
+            if valid:
+                self.total = int(match[3])
+                if self.validator is None:
+                    self.validator = video_transfer._identity(response)
+                for key, header in (("etag", "ETag"), ("last_modified", "Last-Modified")):
+                    if response.headers.get(header):
+                        self.member[key] = response.headers[header]
+                self._responses[id(response)] = response
+        if not valid:
             response.close()
+            if closed:
+                raise RuntimeError("下载已停止。")
             raise preview_streams.Unavailable()
-        self.total = int(match[3])
-        for key, header in (("etag", "ETag"), ("last_modified", "Last-Modified")):
-            if response.headers.get(header):
-                self.member[key] = response.headers[header]
         return response
 
+    def _chunks(self, start, end):
+        response = self.open(start, end)
+        received = 0
+        try:
+            for chunk in response.iter_content(65536):
+                self.checkpoint()
+                received += len(chunk)
+                if received > end - start + 1:
+                    raise preview_streams.Unavailable()
+                if chunk:
+                    self.receive(len(chunk))
+                    yield chunk
+            if received != end - start + 1:
+                raise PreparationError("network_connection", "视频源连接中断，请重新下载。")
+        finally:
+            self.release(response)
+
+    def _block(self, start, end):
+        # A failed block has not been exposed to FFmpeg, so retry it from its
+        # start without duplicating any bytes already sent to the consumer.
+        for attempt in range(3):
+            self.checkpoint()
+            try:
+                return b"".join(self._chunks(start, end))
+            except (requests.RequestException, PreparationError):
+                if attempt == 2:
+                    raise
+
+    def chunks(self, start, end):
+        if start > end:
+            return
+        count = min(CONNECTIONS, self.connections)
+        if count <= 1 or end - start + 1 <= RANGE_THRESHOLD or not (self.validator and self.validator[1]):
+            yield from self._chunks(start, end)
+            return
+        pool = ThreadPoolExecutor(max_workers=count, thread_name_prefix="delivery-range")
+        pending, offset, complete = deque(), start, False
+
+        def submit():
+            nonlocal offset
+            right = min(end, offset + RANGE_BLOCK - 1)
+            pending.append(pool.submit(copy_context().run, self._block, offset, right))
+            offset = right + 1
+
+        try:
+            for _ in range(count):
+                if offset <= end:
+                    submit()
+            while pending:
+                future = pending.popleft()
+                while not wait((future,), timeout=.1).done:
+                    self.checkpoint()
+                self.checkpoint()
+                data = future.result()
+                for position in range(0, len(data), 65536):
+                    self.checkpoint()
+                    yield data[position:position + 65536]
+                # Keep at most `count` blocks, including the one being fed.
+                del data, future
+                if offset <= end:
+                    submit()
+            complete = True
+        finally:
+            if not complete:
+                self.close()
+            for future in pending:
+                future.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+
     def close(self):
-        if self.response:
-            self.response.close()
+        self._closed.set()
+        with self._lock:
+            responses, self._responses = list(self._responses.values()), {}
+        for response in responses:
+            response.close()
 
 
 def prepare(page, info, ydl):
@@ -93,6 +199,7 @@ def prepare(page, info, ydl):
                     if any(s.get("codec_name") not in {"h264", "hevc", "av1", "aac", "alac", "mp3"} for s in tracks if s.get("codec_type") in {"video", "audio"}):
                         raise preview_streams.Unavailable()
                     member["total"] = source.total
+                    member["validator"] = list(source.validator or ("", ""))
                 finally:
                     source.close()
     except HTTPException:
@@ -107,6 +214,21 @@ def prepare(page, info, ydl):
 
 
 def stream(plan):
+    # Starlette advances synchronous iterators in a fresh worker Context for
+    # every chunk. Keep both scope tokens and close() in one private Context.
+    context, iterator = copy_context(), _scoped_stream(plan)
+    try:
+        while True:
+            try:
+                chunk = context.run(next, iterator)
+            except StopIteration:
+                return
+            yield chunk
+    finally:
+        context.run(iterator.close)
+
+
+def _scoped_stream(plan):
     from backend.modules.delivery import service
     claimed = service.accounts.redis_client().eval("""if redis.call('HGET',KEYS[1],'status') ~= 'ready' then return 0 end;
         redis.call('HSET',KEYS[1],'status','running','stream_status','running'); return 1""", 1, service.key("state", plan["uid"], plan["id"]))
@@ -123,13 +245,14 @@ def stream(plan):
         raise
 
 
-def _stream(plan, access, service):
+def _stream(plan, access, service, input_factory=Input):
+    clock = getattr(service, "clock", time)
     stopped, errors, lock = threading.Event(), [], threading.Lock()
     inputs, pipes, threads, completed = [], [], [], []
     process = None
     source_bytes, output_bytes, duration = 0, 0, 0.0
-    last_bytes, last_time = 0, time.monotonic()
-    speed, last_output = -1.0, time.monotonic()
+    last_bytes, last_time = 0, clock.monotonic()
+    speed, last_output, last_source_progress = -1.0, clock.monotonic(), clock.monotonic()
     checked_at = 0.0
     total = sum(m["total"] for m in plan["stream_inputs"])
     directory = None
@@ -138,7 +261,9 @@ def _stream(plan, access, service):
         nonlocal checked_at
         if stopped.is_set():
             raise RuntimeError("下载已停止。")
-        now = time.monotonic()
+        if getattr(service, "paused", lambda: False)():
+            service.check(plan)
+        now = clock.monotonic()
         if now - checked_at >= .5:
             service.check(plan)
             checked_at = now
@@ -148,7 +273,7 @@ def _stream(plan, access, service):
     def publish(*, final=False):
         nonlocal speed, last_bytes, last_time
         with lock:
-            now = time.monotonic()
+            now = clock.monotonic()
             elapsed = now - last_time
             if elapsed >= .5:
                 speed = (source_bytes - last_bytes) / elapsed
@@ -157,8 +282,14 @@ def _stream(plan, access, service):
                 transferred_bytes=output_bytes, stream_status="verified" if final else "running")
         service.update(plan, status="running", phase="delivered" if final else "transferring", **snapshot)
 
+    def source_progress(_size):
+        nonlocal last_source_progress
+        with lock:
+            last_source_progress = clock.monotonic()
+
     def feed(source, pipe, done):
         nonlocal source_bytes
+        source_progress(0)
         def chunks():
             nonlocal source_bytes
             for chunk in source.feed():
@@ -179,6 +310,9 @@ def _stream(plan, access, service):
             done.set()
         except Exception as exc:
             errors.append(exc)
+            stopped.set()
+            for source in inputs:
+                source.close()
             if process and process.poll() is None:
                 process.kill()
         finally:
@@ -197,11 +331,15 @@ def _stream(plan, access, service):
         try:
             while not stopped.wait(.5):
                 check()
-                if time.monotonic() - last_output > 60:
+                now = clock.monotonic()
+                with lock:
+                    source_idle, output_idle = now - last_source_progress, now - last_output
+                if source_idle > 60 and output_idle > 60:
                     raise RuntimeError("下载超过 60 秒没有输出，请重试。")
                 publish()
         except Exception as exc:
             errors.append(exc)
+            stopped.set()
             if process and process.poll() is None:
                 process.kill()
             for source in inputs:
@@ -217,7 +355,7 @@ def _stream(plan, access, service):
         directory = tempfile.TemporaryDirectory(prefix="mux-", dir=storage.directory("temp", uid=plan["uid"]))
         command = [str(paths.FFMPEG_DIR / runtime.executable_name("ffmpeg")), "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:2"]
         for index, member in enumerate(plan["stream_inputs"]):
-            source = Input(plan["page"], member, check)
+            source = input_factory(plan["page"], member, check, source_progress)
             inputs.append(source)
             source.inspect(Path(directory.name) / f"{index}.mp4")
             pipe = preview_streams.LocalPipe(Path(directory.name), f"{plan['id']}-{index}", check)
@@ -225,6 +363,8 @@ def _stream(plan, access, service):
             command += ["-thread_queue_size", "32", "-protocol_whitelist", "file,pipe", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", pipe.path]
         video = next(i for i, m in enumerate(plan["stream_inputs"]) if m["video"])
         audio = next((i for i, m in enumerate(plan["stream_inputs"]) if m["audio"]), None)
+        for index, source in enumerate(inputs):
+            source.connections = CONNECTIONS - len(inputs) + 1 if index == video else 1
         command += ["-map", f"{video}:v:0"]
         if audio is not None:
             command += ["-map", f"{audio}:a:0"]
@@ -239,7 +379,7 @@ def _stream(plan, access, service):
         while chunk := process.stdout.read(64 * 1024):
             check()
             output_bytes += len(chunk)
-            last_output = time.monotonic()
+            last_output = clock.monotonic()
             yield chunk
         code = process.wait(timeout=10)
         for thread in threads:

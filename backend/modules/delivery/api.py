@@ -10,7 +10,7 @@ from collections import deque
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
@@ -40,12 +40,20 @@ class PlanRequest(BaseModel):
     destination: Literal["device", "library"] = "device"
     compatibility: bool = False
     stream_video: bool = False
+    resume_video: bool = False
 
 
 class CompletionRequest(BaseModel):
     status: Literal["completed", "cancelled", "handed_off", "failed", "library_saved"]
     completion_source: Literal["filesystem", "browser", "none"] = "none"
     transferred_bytes: int = Field(default=0, ge=0)
+    generation: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,96}$")
+
+
+class DownloadControl(BaseModel):
+    action: Literal["start", "pause", "resume", "cancel", "restart"]
+    generation: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,96}$")
+    committed_bytes: int | None = Field(default=None, ge=0)
 
 
 class BatchRequest(BaseModel):
@@ -70,6 +78,8 @@ def content(identity: str, request: Request):
         return storage.media_response(path, download=True)
     headers = {"Cache-Control": "private, no-store", "X-Accel-Buffering": "no", "Content-Disposition": disposition(plan["filename"])}
     if plan["mode"] == "stream":
+        if plan.get("resumable"):
+            raise HTTPException(409, "此下载通过可恢复分块接口保存，请使用继续下载。")
         from backend.modules.delivery import video_stream
         if request.headers.get("range"):
             raise HTTPException(416, "合并下载需要从头开始。")
@@ -94,7 +104,43 @@ def content(identity: str, request: Request):
 @router.get("/{identity}/state")
 def download_state(identity: str):
     plan = service.progress_plan(identity)
+    if plan.get("resumable"):
+        from backend.modules.delivery import resumable_video
+        service.check(plan)
+        return resumable_video.state(plan)
     return service.state(plan)
+
+
+def resume_plan(identity):
+    plan = service.progress_plan(identity)
+    if not plan.get("resumable"):
+        raise HTTPException(409, "此任务不支持暂停或续传，请重新下载。")
+    service.check(plan)
+    return plan
+
+
+@router.post("/{identity}/control")
+def control_download(identity: str, payload: DownloadControl):
+    from backend.modules.delivery import resumable_video
+    plan = resume_plan(identity)
+    fresh = None
+    if payload.action in {"start", "resume", "restart"} and resumable_video.needs_refresh(plan):
+        fresh = service.refresh_resume_plan(plan)
+    return resumable_video.control(plan, payload.action, generation=payload.generation,
+        committed_bytes=payload.committed_bytes, refreshed_plan=fresh)
+
+
+@router.get("/{identity}/chunk")
+def download_chunk(identity: str, generation: str = Query(pattern=r"^[a-zA-Z0-9_-]{1,96}$"),
+                   offset: int = Query(ge=0), limit: int = Query(default=1048576, ge=1, le=1048576)):
+    from backend.modules.delivery import resumable_video
+    plan = resume_plan(identity)
+    result = resumable_video.chunk(plan, generation, offset, limit)
+    if result is None:
+        return Response(status_code=204, headers={"Cache-Control": "private, no-store", "X-Generation": generation})
+    data, headers = result
+    return Response(content=data, status_code=206, media_type="video/mp4",
+        headers=headers | {"Cache-Control": "private, no-store", "Content-Length": str(len(data)), "X-Accel-Buffering": "no"})
 
 
 @router.post("/{identity}/complete")
@@ -102,6 +148,17 @@ def complete(identity: str, payload: CompletionRequest):
     plan = service.progress_plan(identity)
     if payload.status == "completed" and payload.completion_source != "filesystem":
         raise HTTPException(422, "浏览器接管下载不能确认为本机保存完成。")
+    if plan.get("resumable"):
+        from backend.modules.delivery import resumable_video
+        service.check(plan)
+        if payload.status == "completed":
+            if not payload.generation:
+                raise HTTPException(409, "缺少视频文件版本，不能确认保存完成。")
+            return resumable_video.finish(plan, payload.generation, payload.transferred_bytes)
+        if payload.status in {"cancelled", "failed"}:
+            return resumable_video.control(plan, "cancel" if payload.status == "cancelled" else "pause",
+                                           generation=payload.generation)
+        raise HTTPException(409, "此下载需要完成本机文件写入后确认。")
     if payload.status == "completed" and plan.get("mode") == "stream":
         current = service.state(plan)
         if current.get("stream_status") != "verified" or int(current.get("transferred_bytes", 0)) != payload.transferred_bytes:

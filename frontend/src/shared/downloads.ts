@@ -5,14 +5,15 @@ import type { FilePickerHandle } from '../features/video/types.ts'
 import { readApiError } from './api/client.ts'
 import { isAndroidApp } from './native/bridge.ts'
 import { saveWithAndroid, saveBlobWithAndroid } from './native/downloads.ts'
+import { probeVideoResumeHandle, saveResumableVideo, VideoDownloadDetached, type VideoCheckpoint, type VideoDownloadState, type VideoResumeControls } from '../features/video/videoResume.ts'
 
-export type DownloadProgress = { phase: 'preparing' | 'transferring' | 'closing'; bytes: number; total: number | null; speed: number; eta: number | null; video?: boolean; sourceBytes?: number; sourceTotal?: number | null; sourceSpeed?: number; percent?: number | null; message?: string }
+export type DownloadProgress = { phase: 'preparing' | 'transferring' | 'closing'; bytes: number; total: number | null; speed: number; eta: number | null; video?: boolean; sourceBytes?: number; sourceTotal?: number | null; sourceSpeed?: number; percent?: number | null; message?: string; status?: VideoDownloadState }
 export type SaveResult = { status: 'saved' | 'handed_off'; bytes: number }
-export type SaveOptions = { handle?: FilePickerHandle | null; controller?: AbortController; fallbackUrl?: string; onProgress?: (progress: DownloadProgress) => void; track?: unknown; nativeTarget?: string; beforeClose?: (bytes: number) => Promise<void> }
-export type MediaRequest = { url: string; title?: string; format_id?: string; parse_record_id?: string; media_type?: 'video' | 'audio'; audio_format?: 'original' | 'm4a' | 'mp3'; destination?: 'device' | 'library'; compatibility?: boolean; stream_video?: boolean }
-export type DeliveryPlan = { download_id: string; mode: 'file' | 'relay' | 'direct' | 'task' | 'stream'; filename: string; url: string; fallback_url: string; state_url?: string | null; task_id?: string; destination: 'device' | 'library' }
+export type SaveOptions = { handle?: FilePickerHandle | null; controller?: AbortController; fallbackUrl?: string; onProgress?: (progress: DownloadProgress) => void; track?: unknown; nativeTarget?: string; beforeClose?: (bytes: number) => Promise<void>; resumeKey?: string; resumeCheckpoint?: VideoCheckpoint; onResumeControls?: (controls: VideoResumeControls | null) => void; onResumeState?: (state: VideoDownloadState, busy: boolean) => void; onResumeCheckpoint?: (checkpoint: VideoCheckpoint) => void }
+export type MediaRequest = { url: string; title?: string; format_id?: string; parse_record_id?: string; media_type?: 'video' | 'audio'; audio_format?: 'original' | 'm4a' | 'mp3'; destination?: 'device' | 'library'; compatibility?: boolean; stream_video?: boolean; resume_video?: boolean }
+export type DeliveryPlan = { download_id: string; mode: 'file' | 'relay' | 'direct' | 'task' | 'stream'; filename: string; url: string; fallback_url: string; state_url?: string | null; task_id?: string; destination: 'device' | 'library'; resumable?: boolean; control_url?: string; chunk_url?: string }
 export const downloadNotice = ref('')
-export const activeDownloads = ref(new Map<string, { label: string; progress: string; detail?: DownloadProgress; cancel: () => void }>())
+export const activeDownloads = ref(new Map<string, { label: string; progress: string; detail?: DownloadProgress; state?: VideoDownloadState; controlBusy?: boolean; pause?: () => void; resume?: () => void; restart?: () => void; cancel: () => void }>())
 let sessionRevision = 0
 
 export function downloadFilename(name: string) {
@@ -21,8 +22,9 @@ export function downloadFilename(name: string) {
 
 export function progressText(progress: DownloadProgress) {
   if (progress.video) {
+    if (progress.status === 'paused' || progress.status === 'retryable' || progress.status === 'failed') return `${progress.message || '下载已暂停，可继续'} · 已写入 ${(progress.bytes / 1048576).toFixed(1)} MB`
     if (progress.phase === 'preparing') return '正在获取所选画质并准备下载…'
-    if (progress.phase === 'closing') return '正在校验音视频并完成文件写入…'
+    if (progress.phase === 'closing') return progress.message || '下载完成，正在校验并保存…'
     const source = progress.sourceBytes === undefined ? '' : `已下载 ${(progress.sourceBytes / 1048576).toFixed(1)}${progress.sourceTotal ? ` / ${(progress.sourceTotal / 1048576).toFixed(1)}` : ''} MB · `
     const rate = progress.sourceSpeed === undefined ? progress.speed : progress.sourceSpeed
     const speed = rate < 0 ? '正在测量速度' : rate >= 1048576 ? `${(rate / 1048576).toFixed(1)} MB/s` : `${Math.round(rate / 1024)} KB/s`
@@ -129,9 +131,9 @@ export async function saveBlob(blob: Blob, name: string, handle?: FilePickerHand
   return { status: 'handed_off' as const, bytes: 0 }
 }
 
-export async function deliveryComplete(id: string, status: 'completed' | 'handed_off' | 'cancelled' | 'failed' | 'library_saved', bytes = 0) {
+export async function deliveryComplete(id: string, status: 'completed' | 'handed_off' | 'cancelled' | 'failed' | 'library_saved', bytes = 0, generation?: string) {
   const response = await fetch(`/api/downloads/${id}/complete`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status, transferred_bytes: bytes, completion_source: status === 'completed' ? 'filesystem' : status === 'handed_off' ? 'browser' : 'none' }) })
+    body: JSON.stringify({ status, transferred_bytes: bytes, generation, completion_source: status === 'completed' ? 'filesystem' : status === 'handed_off' ? 'browser' : 'none' }) })
   if (!response.ok) throw new Error(await readApiError(response))
   const actual = await response.json()
   if (actual.status !== status) throw new Error(actual.status === 'failed' || actual.status === 'cancelled'
@@ -180,7 +182,7 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
   activeDownloads.value.set(id, { label: downloadFilename(`${request.title || 'download'}.${ext}`), progress: '正在选择保存位置…', cancel: () => controller.abort(new DOMException('下载已取消', 'AbortError')) })
   const onProgress: NonNullable<SaveOptions['onProgress']> = progress => {
     latestProgress = progress
-    if (video) {
+    if (video && !progress.status) {
       progress = { ...progress, video: true,
         percent: progress.phase === 'transferring' && !compatibilityTask && progress.total ? Math.min(99, progress.bytes / progress.total * 100) : null }
       if (sourceState) {
@@ -231,9 +233,31 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
     // Invoke the picker during the click, before source parsing or any request.
     const handle = request.destination === 'library' ? null : options.handle === undefined ? await chooseFile(`${request.title || 'download'}.${ext}`) : options.handle
     controller.signal.throwIfAborted()
-    plan = options.preparedPlan || await prepareMedia({ ...request, stream_video: video && Boolean(handle) }, controller, onProgress, onTask)
+    const resumable = video && Boolean(options.resumeKey) && Boolean(handle) && (options.resumeCheckpoint ? true : await probeVideoResumeHandle(handle))
+    plan = options.preparedPlan || await prepareMedia({ ...request, stream_video: video && Boolean(handle), resume_video: resumable }, controller, onProgress, onTask)
     const active = activeDownloads.value.get(id)
     if (active) active.label = downloadFilename(plan.filename)
+    if (resumable && handle && plan.resumable && plan.control_url && plan.chunk_url && plan.state_url) {
+      const result = await saveResumableVideo(plan, handle, controller, { key: options.resumeKey!, request, checkpoint: options.resumeCheckpoint,
+        onProgress, onCheckpoint: options.onResumeCheckpoint,
+        onState(state, busy) {
+          const item = activeDownloads.value.get(id)
+          if (item) { item.state = state; item.controlBusy = busy }
+          options.onResumeState?.(state, busy)
+        },
+        onControls(controls) {
+          const item = activeDownloads.value.get(id)
+          const run = (operation: () => Promise<void>) => () => { void operation().catch(error => { downloadNotice.value = error instanceof Error ? error.message : '下载操作失败。' }) }
+          if (item) { item.pause = run(controls.pause); item.resume = run(controls.resume); item.restart = run(controls.restart); item.cancel = run(controls.cancel) }
+          options.onResumeControls?.(controls)
+        },
+        replan: () => prepareMedia({ ...request, stream_video: true, resume_video: true }, controller, onProgress, onTask),
+        complete: (actualPlan, bytes, generation) => deliveryComplete(actualPlan.download_id, 'completed', bytes, generation),
+      })
+      plan = result.plan
+      if (revision === sessionRevision) downloadNotice.value = saveMessage(result)
+      return result
+    }
     if (plan.mode === 'stream' && plan.state_url) {
       monitor = new AbortController()
       const signal = monitor.signal
@@ -278,10 +302,11 @@ export async function downloadMedia(request: MediaRequest, options: SaveOptions 
     if (revision === sessionRevision) downloadNotice.value = saveMessage(result)
     return { ...result, plan }
   } catch (error) {
+    if (error instanceof VideoDownloadDetached) throw error
     if (revision === sessionRevision) downloadNotice.value = error instanceof DOMException && error.name === 'AbortError' ? '下载已取消。' : error instanceof Error ? error.message : '保存状态未确认。'
-    if (plan) void deliveryComplete(plan.download_id, controller.signal.aborted ? 'cancelled' : 'failed').catch(() => {})
+    if (plan && !plan.resumable) void deliveryComplete(plan.download_id, controller.signal.aborted ? 'cancelled' : 'failed').catch(() => {})
     throw error
-  } finally { monitor?.abort(); await monitoring; activeDownloads.value.delete(id) }
+  } finally { monitor?.abort(); await monitoring; options.onResumeControls?.(null); activeDownloads.value.delete(id) }
 }
 
 export const saveMessage = (result: { status: string }) => result.status === 'saved' ? '已保存到你选择的位置。' : result.status === 'library' ? '已保存到云端资料库。' : '已交给浏览器下载，请在浏览器下载列表查看结果。'

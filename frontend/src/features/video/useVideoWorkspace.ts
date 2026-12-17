@@ -15,6 +15,7 @@ import { extractHttpUrl } from '../../shared/utils/downloadInput'
 import type { ParseResult, TaskResult, SummaryTaskResult, PreviewState, SummaryTab, FilePickerHandle } from './types'
 import { readApiError } from '../../shared/api/client'
 import { useBrowserSession } from './useBrowserSession'
+import { currentDeviceId } from '../../shared/device'
 
 export function useVideoWorkspace(returnMusicCenter: () => void, activate: () => void) {
   const url = ref('')
@@ -160,7 +161,8 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     requestBilibiliLogin: bilibili.requestBilibiliLogin,
     requestBilibiliSpeechConfirmation: bilibili.requestBilibiliSpeechConfirmation,
   })
-  const { startDownload, startPolling, saveFinishedFile, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination } = useVideoDownload({
+  const { startDownload, startPolling, saveFinishedFile, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination,
+    downloadState, downloadControlBusy, canPauseDownload, canResumeDownload, canRestartDownload, pauseDownload, resumeDownload, restartDownload } = useVideoDownload({
     url,
     parseResult,
     activeRecordId,
@@ -177,6 +179,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     prepareFormats,
     suggestedExtension,
     refreshTaskReferences,
+    resumeScope: () => ({ uid: account.value?.id || '', device: currentDeviceId() }),
   })
 
   function suggestedExtension() {
@@ -287,12 +290,14 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
       }
       if (revision !== revisions.record) return
       const download = detail.tasks.find((item: VideoTaskReference) => item.kind === 'download' && item.status === 'finished' && /\.(mp4|webm)$/i.test(item.filename || '')) || detail.tasks.find((item: VideoTaskReference) => item.kind === 'download' && item.status === 'finished') || detail.tasks.find((item: VideoTaskReference) => item.kind === 'download')
-      if (download) {
+      if (download && !downloadProgress.value) {
         const restoredTask = await api(`/api/tasks/${download.task_id}`)
         if (revision !== revisions.record) return
-        task.value = restoredTask
-        localVideoUrl.value = downloadedPreviewUrl(task.value) || ''
-        if (['pending', 'running'].includes(task.value?.status || '')) await startPolling(download.task_id)
+        if (!downloadProgress.value) {
+          task.value = restoredTask
+          localVideoUrl.value = downloadedPreviewUrl(task.value) || ''
+          if (['pending', 'running'].includes(task.value?.status || '')) await startPolling(download.task_id)
+        }
       }
       if (revision !== revisions.record) return
       if (detail.view?.mind_map_id !== renderedMindMap.value?.task_id) currentMapView.value = null
@@ -800,6 +805,14 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     saveProgress,
     downloadProgress,
     downloadDestination,
+    downloadState,
+    downloadControlBusy,
+    canPauseDownload,
+    canResumeDownload,
+    canRestartDownload,
+    pauseDownload,
+    resumeDownload,
+    restartDownload,
     savePlaybackProgress,
     saveVideoView,
     savingFile,

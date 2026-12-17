@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import selectors
 import struct
 import threading
 import time
@@ -245,14 +246,18 @@ class LocalPipe:
                         if exc.errno != errno.ENXIO:
                             raise
                         threading.Event().wait(0.05)
-                for chunk in chunks:
-                    offset = 0
-                    while offset < len(chunk):
-                        self.check()
-                        try:
-                            offset += os.write(self.handle, chunk[offset:])
-                        except BlockingIOError:
-                            threading.Event().wait(0.05)
+                with selectors.DefaultSelector() as writable:
+                    writable.register(self.handle, selectors.EVENT_WRITE)
+                    for chunk in chunks:
+                        offset = 0
+                        while offset < len(chunk):
+                            self.check()
+                            try:
+                                offset += os.write(self.handle, chunk[offset:])
+                            except BlockingIOError:
+                                # Wake as soon as FFmpeg drains the pipe. The
+                                # timeout only bounds cancellation checks.
+                                writable.select(timeout=0.05)
         finally:
             self.close()
 

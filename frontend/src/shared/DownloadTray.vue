@@ -11,7 +11,18 @@ onBeforeUnmount(() => clearTimeout(noticeTimer))
 
 <template>
   <aside v-if="activeDownloads.size || downloadNotice" class="download-tray" aria-label="本机下载" aria-live="polite">
-    <div v-for="[id, download] in activeDownloads" :key="id"><strong>{{ download.label }}</strong><small v-if="download.detail?.video">{{ download.detail.phase === 'preparing' ? '1 / 2 · 准备下载' : '2 / 2 · 下载并保存' }}</small><p>{{ download.progress }}</p><progress v-if="download.detail" :value="download.detail.video ? download.detail.percent ?? undefined : download.detail.phase === 'transferring' && download.detail.total ? Math.min(99, download.detail.bytes / download.detail.total * 100) : undefined" max="100" :aria-label="`${download.label} 保存进度`" /><button type="button" @click="download.cancel">取消下载</button></div>
+    <div v-for="[id, download] in activeDownloads" :key="id">
+      <strong>{{ download.label }}</strong>
+      <small v-if="download.detail?.video">{{ download.detail.phase === 'preparing' ? '1 / 2 · 准备下载' : '2 / 2 · 下载并保存' }}<template v-if="download.state === 'paused'"> · 已暂停</template><template v-else-if="download.state === 'retryable'"> · 可继续</template><template v-else-if="download.state === 'failed'"> · 需要重新下载</template><template v-else-if="download.state === 'verifying' || download.detail.phase === 'closing'"> · 正在校验并保存</template></small>
+      <p>{{ download.progress }}</p>
+      <progress v-if="download.detail" :value="download.detail.video ? download.detail.percent ?? undefined : download.detail.phase === 'transferring' && download.detail.total ? Math.min(99, download.detail.bytes / download.detail.total * 100) : undefined" max="100" :aria-label="`${download.label} 下载进度`" />
+      <div class="download-actions">
+        <button v-if="download.pause && download.state === 'running'" type="button" :disabled="download.controlBusy" @click="download.pause">暂停下载</button>
+        <button v-if="download.resume && ['paused', 'retryable'].includes(download.state || '')" type="button" :disabled="download.controlBusy" @click="download.resume">继续下载</button>
+        <button v-if="download.restart && download.state && !['completed', 'cancelled'].includes(download.state)" type="button" :disabled="download.controlBusy" @click="download.restart">重新下载</button>
+        <button type="button" :disabled="download.controlBusy" @click="download.cancel">取消下载</button>
+      </div>
+    </div>
     <div v-if="downloadNotice"><span>{{ downloadNotice }}</span><button type="button" aria-label="关闭下载提示" @click="downloadNotice = ''">关闭</button></div>
   </aside>
 </template>
@@ -24,5 +35,8 @@ onBeforeUnmount(() => clearTimeout(noticeTimer))
 .download-tray > div + div { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--music-line, #ccd6df); }
 .download-tray progress { display: block; width: 100%; height: 6px; margin: 10px 0 6px; accent-color: var(--music-accent, #228c74); }
 .download-tray button { margin: 6px 0 0 8px; padding: 4px 8px; cursor: pointer; color: inherit; background: transparent; border: 1px solid #abb7c5; border-radius: 4px; }
+.download-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.download-actions button { margin: 0; min-height: 32px; }
+.download-actions button:disabled { cursor: wait; opacity: .6; }
 @media (max-width: 760px) { .download-tray { bottom: calc(90px + env(safe-area-inset-bottom)); } :global(body:has(.has-music-player)) .download-tray { bottom: calc(170px + env(safe-area-inset-bottom)); } }
 </style>

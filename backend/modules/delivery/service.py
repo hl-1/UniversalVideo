@@ -60,8 +60,9 @@ def update(plan, **changes):
                     if exc.status_code != 404:
                         raise
             terminal = previous if previous.get("status") in TERMINAL else previous | changes
-            snapshot = terminal | {name: plan.get(name) for name in ("destination", "mode", "filename", "media_identity", "task_id", "device_id", "client_kind", "origin_sid", "sid", "source_kind", "provider", "source_id", "policy_version")}
-            snapshot.update(source_url=plan.get("page") or plan.get("source_url"), parse_record_id=plan.get("request", {}).get("parse_record_id") or plan.get("parse_record_id"))
+            snapshot = terminal | {name: plan.get(name) for name in ("destination", "mode", "filename", "media_identity", "task_id", "device_id", "client_kind", "origin_sid", "sid", "source_kind", "provider", "source_id", "policy_version", "resumable", "request")}
+            snapshot["request"] = plan.get("request") or {}
+            snapshot.update(source_url=plan.get("page") or plan.get("source_url"), parse_record_id=snapshot["request"].get("parse_record_id") or plan.get("parse_record_id"))
             accounts.register_resource("delivery", plan["id"], snapshot, uid=plan["uid"])
             if previous.get("status") in TERMINAL:
                 client.hset(state_key, mapping={name: str(previous[name]) for name in ("status", "phase", "completion_source", "transferred_bytes") if name in previous})
@@ -91,7 +92,7 @@ def check(plan):
     if status in {"cancelled", "failed"}:
         raise HTTPException(409, "下载已取消或失败，请重新下载。")
     accounts.active_worker(plan["uid"], source={"url": plan.get("page")})
-    record = plan.get("request", {}).get("parse_record_id")
+    record = (plan.get("request") or {}).get("parse_record_id")
     if record:
         accounts.resource("video_parse", record)
 
@@ -112,6 +113,7 @@ def save_plan(plan):
         pipeline.execute()
     accounts.register_resource("delivery", plan["id"], {
         "delivery_version": 2, "source_kind": plan.get("source_kind"), "provider": plan.get("provider"), "source_id": plan.get("source_id"), "policy_version": 2, "device_id": plan["device_id"], "origin_sid": plan["sid"], "client_kind": plan["client_kind"], "destination": plan["destination"], "delivery_mode": plan["mode"],
+        "resumable": bool(plan.get("resumable")), "request": plan.get("request", {}) if plan.get("resumable") else {},
         "status": "ready", "suggested_filename": plan["filename"], "media_identity": plan.get("media_identity"), "task_id": plan.get("task_id"),
         "source_url": plan.get("page"), "parse_record_id": plan.get("request", {}).get("parse_record_id")})
     return plan
@@ -142,17 +144,30 @@ def progress_plan(identity):
     if (row["user_id"] != accounts.owner_id() or old.get("origin_sid") != accounts.current().session_id
             or old.get("device_id") != accounts.current().device_id):
         raise HTTPException(404, "本设备没有此下载记录。")
-    return old | {"uid": row["user_id"], "id": identity, "mode": old.get("mode") or old.get("delivery_mode")}
+    return old | {"uid": row["user_id"], "id": identity, "mode": old.get("mode") or old.get("delivery_mode"),
+                  "sid": old.get("sid") if old.get("sid") is not None else old.get("origin_sid")}
 
 
-def resolve(payload, *, origin="", allow_direct=True):
+def resolve(payload, *, origin="", allow_direct=True, persist=True):
     accounts.require_device()
+    def resolved(plan):
+        if not persist:
+            return plan
+        result = save_plan(plan)
+        if result.get("resumable"):
+            from backend.modules.delivery import resumable_video
+            try:
+                resumable_video.create(result)
+            except Exception:
+                update(result, status="failed", phase="failed", error="无法准备可恢复下载，请检查临时空间后重试。")
+                raise
+        return result
     if payload.media_type == "audio" and payload.destination != "device":
         raise HTTPException(422, "歌曲下载只保存到当前设备；上传本站请使用本站音源入口。")
     if str(payload.url).startswith("/api/music/site/"):
         from backend.modules.music.site import asset
         item = asset(str(payload.url).split("/")[4])
-        return save_plan({"destination": "device", "page": str(payload.url), "request": payload.model_dump(mode="json"),
+        return resolved({"destination": "device", "page": str(payload.url), "request": payload.model_dump(mode="json"),
             "mode": "file", "source_filename": item["filename"], "filename": item["original_filename"],
             "media_identity": f"site:{item['id']}", "source_kind": "site", "provider": "site", "source_id": item['id']})
     page = urls.normalize_url(str(payload.url))
@@ -171,9 +186,9 @@ def resolve(payload, *, origin="", allow_direct=True):
     if payload.destination == "library" or payload.compatibility:
         from backend.modules.video.api import download_endpoint
         from backend.modules.video.schemas import DownloadRequest
-        request = payload.model_dump(exclude={"title", "stream_video"})
+        request = payload.model_dump(exclude={"title", "stream_video", "resume_video"})
         result = download_endpoint(DownloadRequest.model_validate(request))
-        return save_plan(base | {"mode": "task", "task_id": result.task_id})
+        return resolved(base | {"mode": "task", "task_id": result.task_id})
     options = parsing._ydl_base_options(page)
     selected = payload.format_id or "bestvideo+bestaudio/best"
     media, headers, title, ext = None, options.get("http_headers", {}), payload.title or "download", "mp4"
@@ -207,11 +222,15 @@ def resolve(payload, *, origin="", allow_direct=True):
                     raise HTTPException(422, "暂不支持直播或 DRM 资源。")
                 members = info.get("requested_formats") or [info]
                 title = info.get("title") or title
-                if payload.stream_video and payload.media_type == "video" and len(members) == 2:
+                if (payload.stream_video or payload.resume_video) and payload.media_type == "video" and 1 <= len(members) <= 2:
                     from backend.modules.delivery import video_stream
                     stream_plan = video_stream.prepare(page, info, ydl)
                     if stream_plan:
-                        return save_plan(base | stream_plan | {"filename": filename(title, "mp4")})
+                        # The short start credential must not expire an active
+                        # transfer whose source URL is still valid.
+                        stream_plan["source_expires_at"] = time.time() + cache.media_ttl(
+                            [member["url"] for member in stream_plan["stream_inputs"]], ceiling=86400)
+                        return resolved(base | stream_plan | {"filename": filename(title, "mp4"), "resumable": bool(payload.resume_video)})
                 if len(members) == 1 and members[0].get("acodec") != "none":
                     member = members[0]
                     media, ext = member.get("url"), member.get("ext") or ext
@@ -223,13 +242,15 @@ def resolve(payload, *, origin="", allow_direct=True):
         if payload.media_type == "audio":
             media = None  # Compatibility pipeline extracts/validates an audio track.
     if not media or urlparse(media).path.lower().endswith((".m3u8", ".mpd")):
+        if not persist:
+            raise HTTPException(409, "视频源无法继续原任务，请重新下载。")
         from backend.modules.video.api import download_endpoint
         from backend.modules.video.schemas import DownloadRequest
-        request = payload.model_dump(exclude={"title", "stream_video"})
+        request = payload.model_dump(exclude={"title", "stream_video", "resume_video"})
         if request["audio_format"] == "original":
             request["audio_format"] = "m4a"
         result = download_endpoint(DownloadRequest.model_validate(request))
-        return save_plan(base | {"mode": "task", "task_id": result.task_id, "filename": filename(title, "mp4" if payload.media_type == "video" else request["audio_format"])})
+        return resolved(base | {"mode": "task", "task_id": result.task_id, "filename": filename(title, "mp4" if payload.media_type == "video" else request["audio_format"])})
     video_network.validate(media)
     base.update(url=media, headers=headers, filename=filename(title, ext), mode="relay")
     # A public CORS response alone is insufficient when cookies or an overseas
@@ -241,7 +262,7 @@ def resolve(payload, *, origin="", allow_direct=True):
                     base["mode"] = "direct"
         except Exception:
             pass
-    return save_plan(base)
+    return resolved(base)
 
 
 def public(plan):
@@ -249,7 +270,28 @@ def public(plan):
             "filename": plan["filename"], "expires_at": plan["expires_at"], "task_id": plan.get("task_id"),
             "url": plan["url"] if plan["mode"] == "direct" else f"/api/downloads/{plan['id']}/content",
             "fallback_url": f"/api/downloads/{plan['id']}/content",
+            "resumable": bool(plan.get("resumable")),
+            "control_url": f"/api/downloads/{plan['id']}/control" if plan.get("resumable") else None,
+            "chunk_url": f"/api/downloads/{plan['id']}/chunk" if plan.get("resumable") else None,
             "state_url": f"/api/downloads/{plan['id']}/state" if plan["mode"] == "stream" else None}
+
+
+def refresh_resume_plan(plan):
+    """Re-resolve credentials in the current request without creating a task."""
+    from backend.modules.delivery.api import PlanRequest
+    request = dict(plan.get("request") or {})
+    request.update(url=plan.get("page") or plan.get("source_url") or request.get("url"),
+                   destination="device", stream_video=True, resume_video=True, compatibility=False)
+    fresh = resolve(PlanRequest.model_validate(request), allow_direct=False, persist=False)
+    if fresh.get("mode") != "stream":
+        raise HTTPException(409, "当前视频源已不支持原任务续传，请重新下载。")
+    source_urls = [member["url"] for member in fresh.get("stream_inputs", [])]
+    remaining = cache.media_ttl(source_urls, ceiling=600)
+    if remaining <= 0:
+        raise HTTPException(410, "新的视频源已过期，请重新解析后重试。")
+    return fresh | {name: plan.get(name) for name in ("id", "uid", "sid", "origin_sid", "device_id", "client_kind")} | {
+        "expires_at": time.time() + remaining,
+        "source_expires_at": time.time() + cache.media_ttl(source_urls, ceiling=86400)}
 
 
 def upstream(plan, *, range_header=None, if_range=None):
@@ -440,6 +482,8 @@ def start_maintenance():
         while not maintenance_stop.wait(60):
             try:
                 collect_temporary()
+                from backend.modules.delivery import resumable_video
+                resumable_video.maintenance()
                 from backend.core import blobs
                 blobs.collect()
             except Exception:
@@ -453,6 +497,8 @@ def stop_maintenance():
 
 
 def cancel_user(uid, key_to_cancel=None):
+    from backend.modules.delivery import resumable_video
+    resumable_video.cancel_user(uid, key_to_cancel)
     client = accounts.redis_client()
     for plan_key in client.scan_iter(key("plan", uid, "*")):
         raw = client.get(plan_key)
@@ -462,5 +508,8 @@ def cancel_user(uid, key_to_cancel=None):
         if key_to_cancel and key_to_cancel not in {plan["id"], plan.get("task_id"), plan.get("source_filename"), plan.get("request", {}).get("parse_record_id")}:
             continue
         update(plan, status="cancelled", phase="cancelled")
+        if plan.get("resumable"):
+            from backend.modules.delivery import resumable_video
+            resumable_video.control(plan, "cancel")
         if plan.get("task_id") and plan["destination"] == "device":
             cleanup_task(plan["task_id"], uid)
