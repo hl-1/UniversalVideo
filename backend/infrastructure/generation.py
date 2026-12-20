@@ -24,13 +24,14 @@ def provider_slot(checkpoint=lambda: None):
         provider_slots.release()
 
 
-def bounded_map(function, items, *, executor, workers, checkpoint=lambda: None, progress=lambda done, total: None):
+def bounded_map(function, items, *, executor, workers, checkpoint=lambda: None, progress=lambda done, total: None, on_ordered=None):
     """Keep at most workers dispatched; return source order even on out-of-order completion."""
     items = list(items)
     results = [None] * len(items)
     pending = {}
     next_index = 0
-    completed = 0
+    completed = emitted = 0
+    ready = set()
     try:
         while pending or next_index < len(items):
             checkpoint()
@@ -46,6 +47,13 @@ def bounded_map(function, items, *, executor, workers, checkpoint=lambda: None, 
                 results[index] = future.result()
                 completed += 1
                 progress(completed, len(items))
+                if on_ordered:
+                    ready.add(index)
+                    while emitted in ready:
+                        checkpoint()
+                        ready.remove(emitted)
+                        on_ordered(results[emitted])
+                        emitted += 1
         return results
     finally:
         # Wait for in-flight requests before callers remove Windows temporary audio files.

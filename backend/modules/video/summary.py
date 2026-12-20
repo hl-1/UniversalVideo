@@ -42,6 +42,10 @@ def _summary_source_label(source: str) -> str:
         return "人工字幕"
     if source == "page_text":
         return "页面文案"
+    if source == "hybrid":
+        return "智能混合（原声与画面辅助校对）"
+    if source == "ocr":
+        return "画面字幕 OCR（采样时间）"
     if source == "speech":
         return "语音转写（分段时间戳）"
     return "自动字幕"
@@ -421,6 +425,9 @@ def _save_summary_files(task: video_tasks.SummaryTask, result: video_schemas.Sum
         "## 字幕/转写文本\n\n"
         f"{transcript_markdown}\n"
     )
+    if result.bilingual:
+        from .transcript_export import markdown
+        markdown_content = markdown(result)
     markdown_path.write_text(markdown_content, encoding="utf-8")
     json_path.write_text(
         json.dumps(result.model_dump(exclude={"markdown_url", "json_url"}), ensure_ascii=False, indent=2),
@@ -433,8 +440,38 @@ def _save_summary_files(task: video_tasks.SummaryTask, result: video_schemas.Sum
     return result
 
 
-def _extract_speech_summary_source(task: video_tasks.SummaryTask, info: dict | None):
-    video_tasks._set_summary_task(task, progress=10, message="未找到可用字幕，正在准备音轨转写")
+def _reusable_audio(task, options):
+    """Only borrow a completed delivery while its device file is still available."""
+    if not task.user_id or not task.parse_record_id or not accounts.principal.get():
+        return None
+    from backend.infrastructure import platform_access
+    from backend.modules.delivery.service import task_path
+    from fastapi import HTTPException
+    if platform_access.platform(task.url):
+        return None
+    track = task.learning.audio_track_id
+    access = options.get("bilibili_access")
+    actor = accounts.current()
+    with video_tasks.tasks_lock:
+        ids = [item.task_id for item in video_tasks.tasks.values()
+               if item.user_id == task.user_id and item.origin_sid == actor.session_id
+               and item.device_id == actor.device_id and item.url == task.url
+               and item.parse_record_id == task.parse_record_id and item.media_type == "audio"
+               and item.destination == "device" and item.status == "finished" and not item.cancel.is_set()
+               and getattr(item, "credential_scope", "") == (access.revision if access else "")
+               and item.format_id == (f"audio-track:{track}" if track else None)]
+    for identity in reversed(ids):
+        try:
+            return task_path(identity)
+        except HTTPException:
+            continue
+    return None
+
+
+def _extract_speech_summary_source(task: video_tasks.SummaryTask, info: dict | None, *, on_chunk=None):
+    if task.learning and task.learning.transcript_source == "subtitle":
+        raise RuntimeError("没有匹配的原语言字幕。请指定语言或选择原声转写。")
+    video_tasks._set_summary_task(task, progress=10, message="正在准备原声转写" if task.learning else "未找到可用字幕，正在准备音轨转写")
     cached = video_parse_cache._get_sniff_cache(task.url)
     if info is None:
         cached = cached or video_parsing.parse_video(task.url)
@@ -451,15 +488,30 @@ def _extract_speech_summary_source(task: video_tasks.SummaryTask, info: dict | N
                 source_url = unquote(selected.format_id.removeprefix("sniff:"))
     options = video_parsing._ydl_base_options(task.url)
     options["http_headers"]["Referer"] = task.url
+    metadata = {}
+    extra = {}
+    if task.learning:
+        task.bilibili_access = options.get("bilibili_access")
+        extra = dict(language=task.learning.source_language, metadata=metadata,
+                     reusable_audio=_reusable_audio(task, options))
+        if task.learning.audio_track_id:
+            source_url, direct = task.url, False
+            options["audio_track_id"] = task.learning.audio_track_id
+    if on_chunk:
+        extra["on_chunk"] = on_chunk
     rows = speech.transcribe_video(
         url=source_url, title=str(info.get("title") or "视频音轨"), task_id=task.task_id,
         work_root=storage.directory("temp", uid=task.user_id or None), ffmpeg_dir=paths.FFMPEG_DIR, options=options, direct=direct,
         expected_duration=info.get("duration"),
         checkpoint=lambda: video_tasks._checkpoint(task, {}),
         progress=lambda value, message: video_tasks._set_summary_task(task, progress=value, message=message),
-        timer=task.timing,
+        timer=task.timing, **extra,
     )
     segments = [video_schemas.SubtitleSegment(start=item.start, end=item.end, timestamp=video_subtitles._format_timestamp(item.start), text=item.text) for item in rows]
+    if task.learning:
+        from .paragraphs import spoken_language
+        task.precise = metadata.get("precise", False)
+        return info, spoken_language(metadata.get("language"), segments, task.learning.source_language), "speech", segments
     return info, "自动识别", "speech", segments
 
 
@@ -477,24 +529,40 @@ def _run_summary(task: video_tasks.SummaryTask) -> None:
                                    started_at_ms=task.timing.now() - probe["elapsed_ms"])
         with task.timing.stage("source", "字幕与转写准备"):
             video_tasks._persist_task(task, "summary", force=True)
-            if task.bilibili_prepared:
+            if task.learning and not task.retry_result and task.learning.transcript_source in {"hybrid", "speech"}:
+                from .hybrid import choose
+                info, language, source, segments = choose(task)
+            elif task.screen_scan:
+                from .screen_source import choose
+                info, language, source, segments = choose(task)
+            elif task.retry_result:
+                old = task.retry_result
+                info = {"title": old.title, "webpage_url": old.webpage_url}
+                language, source, segments = old.language, old.bilingual.source, old.transcript
+            elif task.bilibili_prepared:
                 prepared = task.prepared_source
                 task.prepared_source = None
                 info, language, source, segments = prepared or _extract_speech_summary_source(task, None)
             else:
                 info, language, source, segments = video_subtitles._extract_summary_source(
                     task.url, speech_fallback=lambda info: _extract_speech_summary_source(task, info),
+                    **({"wanted": task.learning.source_language} if task.learning else {}),
                 )
         title = str(info.get("title") or "未命名视频")
         webpage_url = str(info.get("webpage_url") or task.url)
         task.source_info = {"title": title, "webpage_url": webpage_url}
-        config = _load_ai_config()
-        config_token = generation.text_config.set(config)
-        task.model_info = {"model": config["model"], "service": urlparse(config.get("base_url") or "https://api.openai.com").hostname}
+        try:
+            config = _load_ai_config()
+            config_token = generation.text_config.set(config)
+            task.model_info = {"model": config["model"], "service": urlparse(config.get("base_url") or "https://api.openai.com").hostname}
+        except RuntimeError:
+            if not task.learning:
+                raise
+            config = None
         video_tasks._set_summary_task(
             task,
-            progress=64.0 if source == "speech" else 42.0,
-            message="语音转写完成，正在生成 AI 摘要" if source == "speech" else f"已提取 {language} 字幕，正在生成 AI 摘要",
+            progress=max(task.progress, 64.0 if source == "speech" else 42.0),
+            message="正在整理双语文稿" if task.learning else "语音转写完成，正在生成 AI 摘要" if source == "speech" else f"已提取 {language} 字幕，正在生成 AI 摘要",
             transcript=segments,
         )
         if task.map_task:
@@ -506,6 +574,15 @@ def _run_summary(task: video_tasks.SummaryTask) -> None:
             task.map_task.timing.stop("waiting_source")
             task.map_task.timing.start("map_queue", "导图任务排队")
             task.map_future = accounts.submit(video_tasks.ai_executor, _run_mind_map, task.map_task, task)
+        if task.learning:
+            from .bilingual import generate
+            with task.timing.stage("summary_model", "双语学习文稿"):
+                result = generate(task, language, source, config)
+            with task.timing.stage("save", "保存文稿"):
+                result = _save_summary_files(task, result)
+            video_tasks._set_summary_task(task, status="finished", progress=100, result=result,
+                message="文稿已生成，部分内容待补充" if result.bilingual.warnings else "双语学习文稿已生成")
+            return
         with task.timing.stage("summary_model", "AI 总结生成"):
             video_tasks._persist_task(task, "summary", force=True)
             summary_markdown = _generate_ai_summary(title, webpage_url, segments, source=source)

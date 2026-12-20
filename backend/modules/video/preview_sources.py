@@ -118,13 +118,15 @@ class QuietLogger:
     info = warning = error = debug
 
 
-def download(job, url: str, target: Path, check, receive, *, format_id=None, on_selected=None) -> tuple[Path, Path | None]:
+def download(job, url: str, target: Path, check, receive, *, format_id=None, on_selected=None, progressive=False) -> tuple[Path, Path | None]:
     options = {**parsing._ydl_base_options(job.value["referer"]), "http_headers": headers(job.value["referer"]),
                "format": format_id or "bestvideo+bestaudio/best", "cachedir": False,
                "noprogress": True, "logger": QuietLogger(), "retries": 0, "fragment_retries": 0,
                "extractor_retries": 0, "socket_timeout": 10, "concurrent_fragment_downloads": 1,
                "hls_prefer_native": True, "hls_use_mpegts": True, "fixup": "never",
                "skip_unavailable_fragments": False, "continuedl": False, "overwrites": True}
+    if progressive:
+        options.update(nopart=True, progress_hooks=[lambda _: check()], max_filesize=1024 ** 3)
     with PreviewYoutubeDL(options, check, receive) as ydl:
         info = ydl.extract_info(url, download=False)
         check()

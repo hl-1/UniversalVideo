@@ -5,10 +5,11 @@ import { safeFilename } from './format.ts'
 import { saveResponseToFile, waitForFileSave } from './fileSave.ts'
 import { downloadFilename, downloadMedia, nativeDownload, progressText, saveMessage as deliveryMessage, type DownloadProgress } from '../../shared/downloads.ts'
 import { downloadedPreviewUrl } from './videoPreview.ts'
-import type { ParseResult, TaskResult, FilePickerHandle } from './types'
+import type { AudioSettings, ParseResult, TaskResult, FilePickerHandle } from './types'
 import { authorizeVideoHandle, resumeProgress, videoResumeKey, videoResumeStore, VideoDownloadDetached, type VideoCheckpoint, type VideoDownloadState, type VideoResumeControls } from './videoResume.ts'
 
 type DownloadContext = {
+  audio: AudioSettings
   url: Ref<string>
   parseResult: Ref<ParseResult | null>
   activeRecordId: Ref<string>
@@ -124,7 +125,7 @@ export function useVideoDownload(context: DownloadContext) {
   async function chooseSaveHandle(file?: TaskResult) {
     if (!window.showSaveFilePicker) return null
     const savedExtension = file?.filename?.split('.').pop()?.toLowerCase()
-    const ext = savedExtension && ['mp4', 'webm', 'mkv', 'm4a', 'mp3'].includes(savedExtension) ? savedExtension : suggestedExtension()
+    const ext = !file && context.audio?.enabled ? context.audio.format : savedExtension && ['mp4', 'webm', 'mkv', 'm4a', 'mp3'].includes(savedExtension) ? savedExtension : suggestedExtension()
     return window.showSaveFilePicker({
       suggestedName: downloadFilename(file?.filename || safeFilename(parseResult.value?.title || 'VideoDream', ext)),
       types: [
@@ -144,6 +145,8 @@ export function useVideoDownload(context: DownloadContext) {
   }
 
   async function runDownload(checkpoint?: VideoCheckpoint, restart?: VideoCheckpoint) {
+    const audio = !checkpoint && !restart && context.audio?.enabled ? { ...context.audio } : null
+    const destination = audio ? 'device' : downloadDestination.value
     const target = checkpoint?.request.url || restart?.request.url || parseResult.value?.webpage_url || extractHttpUrl(url.value)
     if (!target || loadingDownload.value || savingFile.value || (!checkpoint && ['pending', 'running'].includes(task.value?.status || ''))) return
     const revision = revisions.record
@@ -162,15 +165,19 @@ export function useVideoDownload(context: DownloadContext) {
     activeSave = controller
     try {
       // The picker must run during the click, before format refresh or parsing.
-      const handle = checkpoint?.handle || restart?.handle || (downloadDestination.value === 'device' ? await chooseSaveHandle() : null)
-      savingFile.value = downloadDestination.value === 'device'
-      task.value = { task_id: `local-${Date.now()}`, status: 'running', progress: 0, message: '正在准备下载', destination: downloadDestination.value }
-      downloadProgress.value = { phase: 'preparing', bytes: 0, total: null, speed: 0, eta: null, video: true }
+      const handle = checkpoint?.handle || restart?.handle || (destination === 'device' && audio?.format !== 'original' ? await chooseSaveHandle() : null)
+      savingFile.value = destination === 'device'
+      task.value = { task_id: `local-${Date.now()}`, status: 'running', progress: 0, message: '正在准备下载', destination }
+      downloadProgress.value = { phase: 'preparing', bytes: 0, total: null, speed: 0, eta: null, video: !audio }
       saveProgress.value = progressText(downloadProgress.value)
       if ((!checkpoint && !restart && !await prepareFormats()) || revision !== revisions.record) return
       controller.signal.throwIfAborted()
-      const request = checkpoint?.request || restart?.request || { url: target, title: parseResult.value?.title, format_id: selectedFormat.value || undefined,
-        parse_record_id: recordId || undefined, destination: downloadDestination.value }
+      const formats = parseResult.value?.formats || []
+      const audioId = audio?.track ? 'audio-track:' + audio.track :
+        (formats.find(f => f.format_id.startsWith('sniffpair:')) || formats.find(f => f.format_id.startsWith('sniff:') || f.format_id === 'douyin-public'))?.format_id
+      const request = checkpoint?.request || restart?.request || { url: target, title: parseResult.value?.title?.slice(0,255), ...(audio ? { format_id: audioId, media_type: 'audio' as const, audio_format: audio.format, compatibility: true }
+          : { format_id: selectedFormat.value || undefined }),
+        parse_record_id: recordId || undefined, destination }
       const result = await downloadMedia(request, {
         handle, controller, resumeKey: checkpoint?.key || restart?.key || checkpointKey(), resumeCheckpoint: checkpoint,
         preparedPlan: checkpoint?.plan,
@@ -181,7 +188,7 @@ export function useVideoDownload(context: DownloadContext) {
           if (revision !== revisions.record) return
           task.value = data
           saveProgress.value = data.message || '正在准备文件…'
-          downloadProgress.value = { phase: 'transferring', bytes: 0, total: null, speed: 0, eta: null, video: true, percent: Math.min(99, data.progress || 0) }
+          downloadProgress.value = { phase: 'transferring', bytes: 0, total: null, speed: 0, eta: null, video: !audio, percent: Math.min(99, data.progress || 0) }
         },
         onProgress(progress) {
           if (revision !== revisions.record) return
@@ -192,7 +199,7 @@ export function useVideoDownload(context: DownloadContext) {
       })
       if (revision !== revisions.record) return
       task.value = { task_id: result.plan.task_id || result.plan.download_id, status: 'finished', progress: 100,
-        message: deliveryMessage(result), filename: result.plan.filename, destination: downloadDestination.value,
+        message: deliveryMessage(result), filename: result.plan.filename, destination,
         download_url: result.status === 'library' ? result.plan.url : undefined }
       if (result.status === 'saved') savedTasks.add(task.value.task_id)
       restoredCheckpoint.value = null; downloadState.value = 'completed'

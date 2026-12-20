@@ -1,7 +1,8 @@
 import { useVideoSummary } from './useVideoSummary'
 import { useBilibiliSession } from './useBilibiliSession'
 import { useVideoDownload } from './useVideoDownload'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { AudioSettings, LearningSettings } from './types'
+import { reactive, computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { canSeekMedia, clampSeekTime, filterMindMapTask, type MindMapTask } from './mindMap'
 import { getRecentLinks } from './recentLinks'
 import { readRecordLocation, recordLocation, type MapView, type VideoTaskReference, type VideoView } from './videoHistory'
@@ -36,6 +37,25 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
   const loadingSummary = ref(false)
   const loadingMindMap = ref(false)
   const generateMindMap = ref(true)
+  const audio = reactive<AudioSettings>({ enabled: false, format: 'mp3', track: '' })
+  const defaults: LearningSettings = { enabled: false, language: 'auto', source: 'auto', region: 'auto', top: 70, bottom: 100, proofread: true, allowSpeech: false, summary: true, map: false }
+  const learning = reactive({ ...defaults })
+  const preferenceKey = () => 'videodream.learning.' + account.value?.id
+  watch(() => account.value?.id, () => {
+    Object.assign(learning, defaults)
+    Object.assign(audio, { enabled: false, format: 'mp3', track: '' })
+    try {
+      if (account.value) Object.assign(learning, JSON.parse(localStorage.getItem(preferenceKey()) || '{}'))
+    } catch { /* Storage is optional. */ }
+  }, { immediate: true })
+  watch(() => learning.source, () => { learning.allowSpeech = false }, { flush: 'sync' })
+  watch(learning, () => {
+    try { if (account.value) localStorage.setItem(preferenceKey(), JSON.stringify({ ...learning, allowSpeech: false })) } catch { /* optional */ }
+  })
+  const audioTracks = computed(() => parseResult.value?.formats.filter(f => f.has_video === false && /^[\w.-]{1,100}$/.test(f.format_id)) || [])
+  watch(() => parseResult.value?.webpage_url, () => {
+    audio.track = audioTracks.value.find(f => f.language && /original|原声/i.test(f.label))?.format_id || ''
+  })
   const statusFetchMs = ref<number | null>(null)
   const mapRenderMs = ref<number | null>(null)
   const savingFile = ref(false)
@@ -137,6 +157,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
     || (localVideoUrl.value && !localPreviewFailed.value)) && previewState.value !== 'loading'))
 
   const { stopSummaryPolling, stopMindMapPolling, startSummary, pollSummary, startMindMap, pollMindMap } = useVideoSummary({
+    learning, audio,
     url,
     parseResult,
     activeRecordId,
@@ -163,6 +184,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
   })
   const { startDownload, startPolling, saveFinishedFile, resetDownload, cancelSave, fileSaved, saveProgress, downloadProgress, downloadDestination,
     downloadState, downloadControlBusy, canPauseDownload, canResumeDownload, canRestartDownload, pauseDownload, resumeDownload, restartDownload } = useVideoDownload({
+    audio,
     url,
     parseResult,
     activeRecordId,
@@ -322,6 +344,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
       const selected = await api(`/api/summaries/${id}`)
       if (revision !== revisions.record || selection !== revisions.summary) return
       summaryTask.value = selected
+      summaryTab.value = selected.generation_mode === 'bilingual' ? 'transcript' : 'summary'
       mindMapTask.value = null; previousMindMap.value = null; currentMapView.value = null
       if (['pending', 'running'].includes(selected.status)) summaryPollingTimer.value = window.setInterval(() => pollSummary(id), 1400)
       await restoreMindMapVersions(id)
@@ -746,6 +769,7 @@ export function useVideoWorkspace(returnMusicCenter: () => void, activate: () =>
 
   return {
     ...bilibili,
+    audio, audioTracks, learning, playbackTime,
     loadingFormats,
     refreshBilibiliFormats,
     activeRecordId,

@@ -22,6 +22,20 @@ class DownloadRequest(BaseModel):
 
 
 class SummaryRequest(BaseModel):
+    generation_mode: Literal["summary", "bilingual"] = "summary"
+    source_language: str = Field(default="auto", pattern=r"^(auto|[a-z]{2,3}(-[A-Za-z]{2,4})?)$")
+    target_language: Literal["zh-CN"] = "zh-CN"
+    word_target: Literal[60, 110, 150] | None = 110
+    transcript_source: Literal["auto", "subtitle", "ocr", "speech", "hybrid"] = "auto"
+    proofread: bool = False
+    allow_speech: bool = False
+    subtitle_region: Literal["auto", "bottom", "custom"] = "auto"
+    crop_top: int = Field(70, ge=0, le=95)
+    crop_bottom: int = Field(100, ge=5, le=100)
+    reproof: bool = False
+    generate_summary: bool = True
+    audio_track_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.-]{1,100}$")
+    retry_task_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")
     url: HttpUrl
     parse_record_id: str | None = Field(default=None, max_length=64)
     generate_mind_map: bool = False
@@ -58,6 +72,7 @@ class PreviewReuseRequest(BaseModel):
 
 
 class FormatInfo(BaseModel):
+    language: str | None = None
     format_id: str
     label: str
     ext: str | None = None
@@ -111,7 +126,40 @@ class SubtitleSegment(BaseModel):
     text: str
 
 
+class Paragraph(BaseModel):
+    cue_ids: list[int] = Field(default_factory=list)
+    topic_end: bool = False
+    raw_text: str = ""
+    needs_review: bool = False
+    id: int
+    start: float
+    end: float | None
+    original: str
+    translation: str = ""
+
+
+class LearningResult(BaseModel):
+    word_target: int | None = None
+    cues: list[Paragraph] = Field(default_factory=list)
+    speech_segments: list[SubtitleSegment] = Field(default_factory=list)
+    screen_segments: list[SubtitleSegment] = Field(default_factory=list)
+    extraction_complete: bool = True
+    proofread: bool = False
+    stats: dict = Field(default_factory=dict)
+    schema_version: int = 1
+    source_language: str
+    target_language: str = "zh-CN"
+    audio_track_id: str | None = None
+    source: str
+    precise: bool
+    paragraphs: list[Paragraph]
+    summary: dict[str, str] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    generate_summary: bool = True
+
+
 class SummaryResult(BaseModel):
+    bilingual: LearningResult | None = None
     title: str
     webpage_url: str
     language: str
@@ -128,6 +176,7 @@ class SummaryResponse(BaseModel):
 
 
 class SummaryTaskResponse(BaseModel):
+    generation_mode: Literal["summary", "bilingual"] = "summary"
     task_id: str
     status: TaskStatus
     progress: float = 0

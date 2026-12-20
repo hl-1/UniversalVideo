@@ -24,7 +24,7 @@ const mapOnly = computed(() => !!props.map && !paired.value)
 const pending = computed(() => ['pending', 'running'].includes(mapOnly.value ? props.map!.status : props.summary.status)
   || paired.value && ['pending', 'running'].includes(props.map!.status))
 const total = computed(() => waitingMap.value ? null : generationTotal(summaryTiming.value, mapTiming.value, paired.value, summaryDelta.value, mapDelta.value))
-const scope = computed(() => mapOnly.value ? '本次仅生成思维导图' : props.summary.mind_map_task_id ? '本次生成总结与思维导图' : '本次仅生成 AI 总结')
+const scope = computed(() => mapOnly.value ? '本次仅生成思维导图' : props.summary.mind_map_task_id ? '本次生成总结与思维导图' : props.summary.generation_mode === 'bilingual' ? '双语学习文稿' : '本次仅生成 AI 总结')
 const taskStates = computed(() => mapOnly.value ? [props.map!.status] : [props.summary.status, ...(paired.value ? [props.map!.status] : [])])
 const taskState = computed(() => pending.value || waitingMap.value ? 'running' : taskStates.value.includes('failed')
   ? paired.value && taskStates.value.includes('finished') ? 'partial' : 'failed' : taskStates.value.includes('cancelled') ? 'cancelled' : 'finished')
@@ -41,13 +41,13 @@ function metric(timing: ExecutionTiming | null, id: string, taskStatus: string, 
   }
 }
 const metrics = computed(() => [
-  { id: 'summary', label: 'AI 总结耗时', ...metric(summaryTiming.value, 'summary_model', props.summary.status, summaryDelta.value),
-    note: mapOnly.value ? '所选总结的生成用时，未计入本次总耗时' : 'AI 总结阶段，含接口等待与重试' },
+  { id: 'summary', label: props.summary.generation_mode === 'bilingual' ? '校对、翻译与总结' : 'AI 总结耗时', ...metric(summaryTiming.value, 'summary_model', props.summary.status, summaryDelta.value),
+    note: mapOnly.value ? '所选总结的生成用时，未计入本次总耗时' : props.summary.generation_mode === 'bilingual' ? '含段落校对、翻译及可选总结，重叠时间仅计一次' : 'AI 总结阶段，含接口等待与重试' },
   { id: 'map', label: '思维导图耗时',
     ...(props.map ? metric(mapTiming.value, 'map_model', props.map.status, mapDelta.value) : { value: waitingMap.value ? '正在获取' : '未生成', state: '', status: '' }),
     note: '导图生成阶段，含分块处理与重试' },
   { id: 'source', label: '字幕 / 转写准备耗时', ...metric(summaryTiming.value, 'source', props.summary.status, summaryDelta.value),
-    note: mapOnly.value ? '来自所选总结，本次直接复用字幕' : '字幕获取，或音轨下载、转换与转写' },
+    note: mapOnly.value ? '来自所选总结，本次直接复用字幕' : '含字幕探测、画面识别或音频转写，重叠时间只计一次' },
 ])
 
 const groups = computed(() => [

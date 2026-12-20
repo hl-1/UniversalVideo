@@ -28,6 +28,7 @@ function setup(t: any, refreshTaskReferences = async () => {}) {
   }
   globalThis.window = browser as unknown as Window & typeof globalThis
   const context = {
+    audio: { enabled: false, format: 'mp3' as const, track: '' },
     url: ref('https://www.bilibili.com/video/sample'),
     parseResult: ref<ParseResult | null>({ title: '测试视频', formats: [] }),
     activeRecordId: ref('record'), revisions: { record: 0 }, errorMessage: ref(''), saveMessage: ref(''),
@@ -271,4 +272,22 @@ test('browser fallback reports download handoff without claiming a successful lo
   assert.equal(storage.size, 0)
   assert.equal(context.savingFile.value, false)
   assert.match(context.saveMessage.value, /已交给浏览器/)
+})
+
+test('audio mode ignores video quality and uses a device audio task', async t => {
+  const { context, download } = setup(t)
+  context.audio.enabled = true
+  context.selectedFormat.value = '1080p'
+  context.parseResult.value!.formats = [{ format_id: 'sniffpair:video|audio', label: 'test' }]
+  let body: any
+  globalThis.fetch = async (_, options) => {
+    body = JSON.parse(String(options?.body))
+    return new Response('{}', { status: 422 })
+  }
+  await download.startDownload()
+  assert.equal(body.media_type, 'audio')
+  assert.equal(body.audio_format, 'mp3')
+  assert.equal(body.destination, 'device')
+  assert.equal(body.format_id, 'sniffpair:video|audio')
+  assert.equal(body.compatibility, true)
 })

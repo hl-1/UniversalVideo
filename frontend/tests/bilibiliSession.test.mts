@@ -226,3 +226,42 @@ test('platform failures show an error without offering login or automatic speech
   assert.equal(context.errorMessage.value, '字幕检查失败')
   assert.equal(context.loadingSummary.value, false)
 })
+
+test('bilingual generation preserves audio track and language after speech confirmation', async t => {
+  const context = summaryContext(async () => 'cancel', async () => 'speech')
+  context.learning = { enabled: true, language: 'en', source: 'auto', map: false, summary: true, proofread: true, region: 'bottom', top: 70, bottom: 100, allowSpeech: false }
+  context.audio = { enabled: false, format: 'mp3', track: '140' }
+  const requests: any[] = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options?.method !== 'POST') return response({ task_id: 'study', status: 'finished' })
+    requests.push(JSON.parse(String(options.body)))
+    return requests.length === 1 ? response({ detail: { code: 'bilibili_speech_confirmation_required' } }, 409) : response({ task_id: 'study' })
+  })
+  await useVideoSummary(context).startSummary()
+  assert.equal(requests[1].bilibili_subtitle_policy, 'speech')
+  assert.equal(requests[1].generation_mode, 'bilingual')
+  assert.equal(requests[1].source_language, 'en')
+  assert.equal(requests[1].subtitle_region, 'bottom')
+  assert.equal(requests[1].allow_speech, false)
+  assert.equal(requests[1].proofread, true)
+  assert.equal(requests[1].word_target,110)
+  assert.equal(requests[1].audio_track_id, '140')
+  assert.equal(requests[1].generate_mind_map, false)
+  assert.equal(context.summaryTab.value, 'transcript')
+})
+
+import { readingGroups } from '../src/features/video/types.ts'
+
+test('reading groups bridge partial timestamps while preserving individual cue times', () => {
+  const data = { source:'hybrid', source_language:'en', precise:false, summary:{}, warnings:[], generate_summary:false,
+    paragraphs: ['What time is it?', "It's 8:30.", 'Next scene.', 'Unaligned'].map((original,i) => ({
+      original, translation:'译', id:i+1, start:[14,17,40,60][i], end:[17,21,43,null][i]
+    })) }
+  const smart = readingGroups(data, 'smart')
+  assert.equal(smart.length, 1)
+  assert.equal(smart[0].original, "What time is it? It's 8:30. Next scene. Unaligned")
+  assert.equal(smart[0].translation, '译译译译')
+  assert.equal(smart[0].end,null)
+  assert.equal(readingGroups(data,'cue')[1].end,21)
+  assert.equal(readingGroups(data,'cue').length,4)
+})

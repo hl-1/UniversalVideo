@@ -76,6 +76,7 @@ def _extract_formats(info: dict[str, Any]) -> list[video_schemas.FormatInfo]:
         candidates.append(
             video_schemas.FormatInfo(
                 format_id=format_id,
+                language=item.get("language"),
                 label=label,
                 ext=item.get("ext"),
                 resolution=item.get("resolution")
@@ -92,4 +93,10 @@ def _extract_formats(info: dict[str, Any]) -> list[video_schemas.FormatInfo]:
             -(fmt.filesize or 0),
         ),
     )
-    return candidates if bilibili else preferred[:12]
+    if bilibili:
+        return candidates
+    visible = preferred[:12]
+    for fmt in candidates:
+        if fmt.has_video is False and fmt.language and fmt not in visible:
+            visible.append(fmt)
+    return visible

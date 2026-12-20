@@ -1,5 +1,11 @@
 # 统一下载、设备曲库与本站音源
 
+## 视频原声下载
+
+视频音频任务在连接音源前检查 ffmpeg 和 ffprobe。显式 VIDEODREAM_FFMPEG_DIR 优先。未配置时优先选择工具齐全的 PATH 目录，Windows 再检查项目同级 dev-infra/tools/media/ffmpeg/binaries/bin 和旧安装目录。缺失时提示目录、工具名和重启方法。仅调整本机工具探测，无 MySQL、Redis、并发或超时变化。
+
+视频页的音频模式复用本机音频任务，提交 compatibility=true，使用真实任务文件扩展名。优先独立音轨，合并源提取音频，支持 MP3、M4A、原始音频。视频画质与音轨选择分开。接口、缓存、存储及回滚见[视频原声与双语学习文稿](bilingual-video-learning.md)。
+
 ## 安卓客户端扩展（2026-10-21）
 
 xianyue Android 通过原生桥接接管资源准备、后台传输及写盘，浏览器继续执行下述浏览器流程。原生队列一次登记整批，最多同时处理两项，Room 保存进度和 ETag；相同资源版本才续传。只有完整写盘并核对既有 `/complete` 返回状态后，才能发布文件并记为保存成功。音频优先索引已发布且可读取的 MediaStore/SAF URI，仅在公开位置不可持续读取时保留私有副本。
