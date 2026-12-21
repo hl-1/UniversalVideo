@@ -30,7 +30,7 @@ class DownloadTask:
         url: str,
         format_id: str | None,
         media_type: Literal["video", "audio"] = "video",
-        audio_format: Literal["m4a", "mp3"] = "m4a",
+        audio_format: Literal["original", "m4a", "mp3"] = "m4a",
     ) -> None:
         self.task_id = task_id
         self.url = video_urls.normalize_url(url)
@@ -95,6 +95,11 @@ class SummaryTask:
         self.cancel = threading.Event()
         self.timing = timing.ExecutionTimer()
         self.model_info = None
+        self.learning = None
+        self.retry_result = None
+        self.precise = True
+        self.screen_scan = False
+        self.screen_result = None
         self.generate_mind_map = False
         self.bilibili_prepared = False
         self.prepared_source = None
@@ -104,6 +109,7 @@ class SummaryTask:
 
     def to_response(self) -> SummaryTaskResponse:
         return video_schemas.SummaryTaskResponse(
+            generation_mode="bilingual" if self.learning or (self.result and self.result.bilingual) else "summary",
             task_id=self.task_id,
             status=self.status,
             progress=round(self.progress, 2),
@@ -164,6 +170,8 @@ ai_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="video-genera
 def _set_summary_task(task: SummaryTask, **changes: Any) -> None:
     _checkpoint(task, changes)
     with summary_tasks_lock:
+        if task.cancel.is_set():
+            changes.update(status="cancelled", message="任务已取消", error=None)
         for key, value in changes.items():
             setattr(task, key, value)
         task.updated_at = time.time()

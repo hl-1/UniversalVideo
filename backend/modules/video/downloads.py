@@ -94,7 +94,8 @@ def _run_domestic_download(task: video_tasks.DownloadTask) -> None:
                "cachedir": False, "noprogress": True, "hls_prefer_native": True,
                "fixup": "never", "skip_unavailable_fragments": False}
     if task.media_type == "audio":
-        options["format"] = "bestaudio/best"
+        track = re.fullmatch(r"audio-track:([a-zA-Z0-9_.-]{1,100})", task.format_id or "")
+        options["format"] = track.group(1) if track else "bestaudio/best"
     selection = task.format_id or "best"
 
     def resolve(ydl):
@@ -206,7 +207,10 @@ def _run_domestic_download(task: video_tasks.DownloadTask) -> None:
                     if task.media_type == "audio":
                         target = task.directory() / f"{task.task_id}.{stem}.{task.audio_format}"
                         video_tasks._set_task(task, progress=98, message="下载完成，正在提取并校验音轨")
-                        audio.export_audio(files[-1], target, paths.FFMPEG_DIR, duration)
+                        if task.audio_format == "original":
+                            target = audio.export_original(files[-1], target, paths.FFMPEG_DIR, duration)
+                        else:
+                            audio.export_audio(files[-1], target, paths.FFMPEG_DIR, duration)
                         _remember_audio_download(target, {"title": title, "provider": "video", "webpage_url": task.url}, task=task)
                     elif len(files) == 1 and not native_media and files[0].suffix.lower() in {".mp4", ".webm", ".mkv", ".flv"}:
                         target = task.directory() / f"{task.task_id}.{stem}{files[0].suffix}"
@@ -565,6 +569,12 @@ def _run_audio_download(task: video_tasks.DownloadTask) -> None:
             direct = True
         options = video_parsing._ydl_base_options(task.url)
         options["http_headers"]["Referer"] = task.url
+        if (task.format_id or "").startswith("audio-track:"):
+            track = task.format_id.partition(":")[2]
+            if not any(f.format_id == track and f.has_video is False for f in result.formats):
+                raise RuntimeError("音轨已失效，请重新解析。")
+            options["audio_track_id"] = track
+            source_url, direct = task.url, False
         target = audio.download_audio(
             url=source_url, title=result.title, task_id=task.task_id, output_format=task.audio_format,
             download_dir=task.directory(), work_dir=task.directory("temp"), ffmpeg_dir=paths.FFMPEG_DIR, options=options, direct=direct,
@@ -590,6 +600,8 @@ def _remember_audio_download(target: Path, metadata: dict, *, task=None) -> None
 
 def _run_download(task: video_tasks.DownloadTask) -> None:
     try:
+        if task.media_type == "audio" and not (task.format_id or "").startswith("music:"):
+            runtime.require_media_tools(paths.FFMPEG_DIR)
         with video_proxy.scope(task.url) as route, bilibili_access.scope(task.url) as access:
             task.bilibili_access = access
             task.credential_scope = access.revision if access else ""

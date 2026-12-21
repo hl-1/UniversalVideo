@@ -30,7 +30,7 @@ def write_audio(path: Path, seconds=2):
 class SpeechResponseTests(unittest.TestCase):
     def test_text_only_response_uses_chunk_offsets_and_removes_model_tags(self):
         segments = speech.response_segments({"text": "<|zh|><|Speech|> 安装 PyCharm。"}, 120.5, 30)
-        self.assertEqual(segments, [speech.SpeechSegment(120.5, 150.5, "安装 PyCharm。")])
+        self.assertEqual(segments, [speech.SpeechSegment(120.5, 150.5, "安装 PyCharm。", precise=False)])
 
     def test_provider_sentence_timestamps_are_offset_and_invalid_segments_rejected(self):
         payload = {"text": "full text", "segments": [

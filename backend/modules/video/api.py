@@ -228,9 +228,31 @@ def summary_endpoint(payload: video_schemas.SummaryRequest) -> video_schemas.Sum
     relation = video_history.validate_relation(payload.parse_record_id, video_urls.normalize_url(str(payload.url)))
     task_id = uuid.uuid4().hex[:12]
     task = video_tasks.SummaryTask(task_id=task_id, url=str(payload.url))
-    if accounts.principal.get() and video_urls._is_bilibili_url(task.url):
+    if payload.generation_mode == "bilingual":
+        if payload.subtitle_region == "custom" and payload.crop_bottom - payload.crop_top < 5:
+            raise HTTPException(422, "字幕区域高度至少为画面的 5%。")
+        if payload.transcript_source == "hybrid" and not payload.allow_speech and not payload.retry_task_id:
+            raise HTTPException(422, "智能混合需要允许语音转写，也可选择画面字幕 OCR。")
+        task.learning = payload
+        task.actor = accounts.current().id if accounts.principal.get() else None
+        if payload.retry_task_id:
+            stored = json.loads(accounts.resource("summary", payload.retry_task_id)["payload"])
+            if (stored.get("url") != task.url or stored.get("parse_record_id") != payload.parse_record_id
+                    or not (stored.get("result") or {}).get("bilingual")
+                    or stored.get("status") not in {"finished", "cancelled", "failed"}):
+                raise HTTPException(422, "请从对应视频已结束的双语任务重试。")
+            task.retry_result = video_schemas.SummaryResult.model_validate(stored["result"])
+            if not task.retry_result.bilingual.extraction_complete:
+                raise HTTPException(422, "画面识别尚未完成，请重新生成文稿。")
+        elif payload.transcript_source == "speech" or (payload.bilibili_subtitle_policy == "speech" and payload.transcript_source != "hybrid"):
+            if payload.transcript_source == "subtitle":
+                raise HTTPException(422, "仅平台字幕模式不会转写，请改用自动选择或原声转写。")
+            task.bilibili_prepared = True
+    task.screen_scan = bool(task.learning and not task.retry_result and not task.bilibili_prepared
+                            and payload.transcript_source in {"ocr", "auto", "hybrid"})
+    if not task.screen_scan and not task.retry_result and accounts.principal.get() and video_urls._is_bilibili_url(task.url):
         task.bilibili_prepared = True
-        if payload.bilibili_subtitle_policy == "prompt":
+        if payload.bilibili_subtitle_policy == "prompt" and not (task.learning and payload.transcript_source == "speech"):
             # Use the actor's credentials, including when an admin opens another user's record.
             uid = accounts.current().id
             cookie_header, session_raw = "", None
@@ -240,6 +262,7 @@ def summary_endpoint(payload: video_schemas.SummaryRequest) -> video_schemas.Sum
                     cookie_header, session_raw = bilibili_session.cookie_header(uid)
                     task.prepared_source = video_subtitles._extract_bilibili_api_summary_source(
                         task.url, cookie_header=cookie_header, strict=True,
+                        **({"wanted": payload.source_language} if task.learning else {}),
                     )
             except video_subtitles.BilibiliLoginRequired as exc:
                 if not (cookie_header and bilibili_session.still_valid(uid, session_raw)):
@@ -249,10 +272,12 @@ def summary_endpoint(payload: video_schemas.SummaryRequest) -> video_schemas.Sum
                 task.timing.update("source", status="finished")
             except video_subtitles.BilibiliSubtitleError as exc:
                 raise HTTPException(502, {"code": "bilibili_subtitle_unavailable", "message": str(exc)}) from None
+            if task.prepared_source is None and task.learning and payload.transcript_source == "subtitle":
+                raise HTTPException(422, "未确认原声语言或没有匹配字幕，请指定原文语言或使用原声转写。")
             if task.prepared_source is None:
                 raise HTTPException(409, {
                     "code": "bilibili_speech_confirmation_required",
-                    "message": "本视频暂无可用字幕，需使用语音转写，耗时通常更长。是否继续？",
+                    "message": "未确认原声语言或没有匹配字幕。可手动指定原文语言，或继续语音转写。" if task.learning else "本视频暂无可用字幕，需使用语音转写，耗时通常更长。是否继续？",
                 })
             task.timing.update("queue", started_at_ms=task.timing.now(), elapsed_ms=0)
     task.generate_mind_map = payload.generate_mind_map
@@ -260,6 +285,11 @@ def summary_endpoint(payload: video_schemas.SummaryRequest) -> video_schemas.Sum
     if relation:
         task.user_id = relation["user_id"]
     with video_tasks.summary_tasks_lock:
+        if task.learning:
+            for current in video_tasks.summary_tasks.values():
+                if (current.status in {"pending", "running"} and current.user_id == task.user_id
+                        and current.learning == payload and current.actor == task.actor):
+                    return video_schemas.SummaryResponse(task_id=current.task_id, mind_map_task_id=current.mind_map_task_id)
         video_tasks.summary_tasks[task_id] = task
     video_tasks._persist_task(task, "summary", force=True)
     if payload.generate_mind_map:
@@ -282,6 +312,20 @@ def task_endpoint(task_id: str) -> video_schemas.TaskResponse:
             return video_schemas.TaskResponse.model_validate(json.loads(accounts.resource("download", task_id)["payload"]))
         raise HTTPException(status_code=404, detail="任务不存在或服务已重启。")
     return task.to_response()
+
+
+@router.post("/api/summaries/{task_id}/cancel")
+def cancel_learning(task_id: str):
+    if accounts.principal.get():
+        accounts.resource("summary", task_id)
+    with video_tasks.summary_tasks_lock:
+        task = video_tasks.summary_tasks.get(task_id)
+        if not task or not task.learning:
+            raise HTTPException(404, "双语任务不存在。")
+        if task.status not in {"pending", "running"}:
+            return {"ok": True}
+    video_tasks.cancel_user_tasks(task.user_id, task_id)
+    return {"ok": True}
 
 
 @router.get("/api/summaries/{task_id}", response_model=video_schemas.SummaryTaskResponse)

@@ -1139,3 +1139,13 @@ button:disabled {
 .composer-footer .composer-submit { margin-left: auto; }
 .composer-submit:hover:not(:disabled) { background: #1258ca; }
 .spin { animation: preview-spin 1s linear infinite; }
+
+.study-switch { display:flex; gap:4px; border-radius:14px; padding:4px; background:#edf2fa; margin:12px 0; }
+.study-switch button { display:flex; justify-content:center; align-items:center; gap:6px; flex:1; border:none; background:transparent; color:#485975; border-radius:11px; min-height:42px; font-weight:600; cursor:pointer; }
+.study-switch button[aria-pressed=true] { color:#1261d8; background:white; box-shadow:0 1px 5px #18396b1c; }
+.study-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:12px; margin-bottom:8px; }
+.study-fields label { font-size:14px; color:#475569; min-width:0; }
+.study-fields select { display:block; width:100%; min-height:44px; padding:8px; margin-top:5px; background:#f8fafc; border:1px solid #dce4ef; border-radius:10px; color:#162238; }
+
+.study-fields input[type=number] { display:block; box-sizing:border-box; width:100%; min-height:44px; padding:8px; margin-top:5px; border:1px solid #dce4ef; border-radius:10px; }
+.scan-details { color:#52647f; line-height:1.7; overflow-wrap:anywhere; }

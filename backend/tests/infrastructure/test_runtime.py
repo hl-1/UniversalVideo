@@ -31,15 +31,39 @@ class RuntimeTests(unittest.TestCase):
 
     def test_ffmpeg_uses_path_directory_without_resolving_symlink(self):
         self.which.side_effect = lambda name: "/custom/bin/ffmpeg" if name == "ffmpeg" else None
-        self.assertEqual(runtime.ffmpeg_directory(), Path("/custom/bin"))
+        with patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(runtime.ffmpeg_directory(), Path("/custom/bin"))
 
     def test_ffprobe_can_locate_media_directory_without_ffmpeg(self):
         self.which.side_effect = lambda name: "/custom/bin/ffprobe" if name == "ffprobe" else None
-        self.assertEqual(runtime.ffmpeg_directory(), Path("/custom/bin"))
+        with patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p.parent == Path("/custom/bin") and p.stem == "ffprobe"):
+            self.assertEqual(runtime.ffmpeg_directory(), Path("/custom/bin"))
 
     def test_windows_retains_legacy_ffmpeg_directory(self):
-        with patch.object(runtime.sys, "platform", "win32"):
-            self.assertEqual(runtime.ffmpeg_directory(), Path(r"C:\softWare\environment\ffmpeg"))
+        legacy = Path(r"C:\softWare\environment\ffmpeg")
+        with patch.object(runtime.sys, "platform", "win32"), \
+                patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p.parent == legacy):
+            self.assertEqual(runtime.ffmpeg_directory(), legacy)
+
+    def test_windows_shared_pair_wins_over_incomplete_path(self):
+        shared = Path(runtime.__file__).resolve().parents[3] / "dev-infra/tools/media/ffmpeg/binaries/bin"
+        self.which.side_effect = lambda name: "/partial/ffmpeg.exe" if name == "ffmpeg" else None
+        with patch.object(runtime.sys, "platform", "win32"), \
+                patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p.parent == shared or p.name == "ffmpeg.exe"):
+            self.assertEqual(runtime.ffmpeg_directory(), shared)
+
+    def test_audio_download_fails_before_network_when_probe_missing(self):
+        from backend.modules.video import downloads, tasks
+        with tempfile.TemporaryDirectory() as folder, patch.object(paths, "FFMPEG_DIR", Path(folder)), \
+                patch.object(downloads.video_proxy, "scope") as network:
+            (Path(folder) / runtime.executable_name("ffmpeg")).touch()
+            task = tasks.DownloadTask("fixture", "https://example.com/video", None, media_type="audio")
+            downloads._run_download(task)
+            network.assert_not_called()
+            self.assertEqual(task.status, "failed")
+            self.assertEqual(task.progress, 0)
+            self.assertIn(str(folder), task.error)
+            self.assertIn(runtime.executable_name("ffprobe"), task.error)
 
     def test_macos_checks_apple_silicon_and_intel_homebrew_locations(self):
         for directory in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):

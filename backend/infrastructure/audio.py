@@ -10,7 +10,7 @@ from typing import Callable, Literal
 
 import requests
 
-from backend.infrastructure.runtime import executable_name
+from backend.infrastructure.runtime import executable_name, require_media_tools
 from backend.infrastructure.ytdlp import YoutubeDL
 from backend.infrastructure import video_network
 
@@ -75,8 +75,7 @@ def download_audio(
     phase: Callable[[str, str], None] | None = None,
     work_dir: Path | None = None,
 ) -> Path:
-    if not all((ffmpeg_dir / executable_name(name)).is_file() for name in ("ffmpeg", "ffprobe")):
-        raise RuntimeError("音轨下载需要 ffmpeg 和 ffprobe，请检查安装目录。")
+    require_media_tools(ffmpeg_dir)
     stem = re.sub(r'[\\/:*?"<>|\s]+', " ", title).strip()[:80] or "audio"
     target = download_dir / f"{task_id}.{stem}.{output_format}"
     with tempfile.TemporaryDirectory(prefix=f"audio-{task_id}-", dir=work_dir or download_dir) as working:
@@ -117,7 +116,7 @@ def download_audio(
                     progress(min(84, 4 + data.get("downloaded_bytes", 0) / total * 80) if total else 10, "正在下载音轨源文件")
 
             ydl_options = {
-                **options, "format": "bestaudio/best", "noplaylist": True,
+                **options, "format": options.get("audio_track_id") or "bestaudio/best", "noplaylist": True,
                 "outtmpl": str(work / "source.%(ext)s"), "progress_hooks": [hook],
                 "ffmpeg_location": str(ffmpeg_dir), "max_filesize": 1024 * 1024 * 1024,
                 "match_filter": require_recording,
@@ -138,22 +137,26 @@ def download_audio(
             phase("audio_convert", "音轨转换与校验")
         staged = work / target.name
         if output_format == "original":
-            info = probe_audio(source, ffmpeg_dir)
-            if expected_duration and abs(info["duration"] - expected_duration) > max(3, expected_duration * .03):
-                raise IncompleteAudioError("音源时长与原内容不符，未保存为完整音频。")
-            if any(stream.get("codec_type") == "video" for stream in info["streams"]):
-                target = target.with_suffix(".m4a")
-                staged = staged.with_suffix(".m4a")
-                export_audio(source, staged, ffmpeg_dir, expected_duration)
-            else:
-                source_format = info.get("format", "").split(",")[0]
-                extension = {"mov": "m4a", "matroska": "webm"}.get(source_format, source_format)
-                if extension not in {"mp3", "m4a", "aac", "flac", "ogg", "wav", "webm"}:
-                    raise RuntimeError("源音频封装暂不支持保留，请选择 MP3 或 M4A。")
-                target = target.with_suffix("." + extension)
-                staged = work / target.name
-                source.replace(staged)
+            staged = export_original(source, staged, ffmpeg_dir, expected_duration)
+            target = target.with_suffix(staged.suffix)
         else:
             export_audio(source, staged, ffmpeg_dir, expected_duration)
         staged.replace(target)
+    return target
+
+def export_original(source: Path, target: Path, ffmpeg_dir: Path, expected_duration=None) -> Path:
+    """Move a validated audio-only source, or extract M4A from a combined stream."""
+    info = probe_audio(source, ffmpeg_dir)
+    if expected_duration and abs(info["duration"] - expected_duration) > max(3, expected_duration * .03):
+        raise IncompleteAudioError("音源时长与原内容不符，未保存为完整音频。")
+    if any(stream.get("codec_type") == "video" for stream in info["streams"]):
+        target = target.with_suffix(".m4a")
+        export_audio(source, target, ffmpeg_dir, expected_duration)
+    else:
+        container = info["format"].split(",")[0]
+        extension = {"mov": "m4a", "matroska": "webm"}.get(container, container)
+        if extension not in {"mp3", "m4a", "aac", "flac", "ogg", "wav", "webm"}:
+            raise RuntimeError("源音频封装暂不支持保留，请选择 MP3 或 M4A。")
+        target = target.with_suffix("." + extension)
+        source.replace(target)
     return target

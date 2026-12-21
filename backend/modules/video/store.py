@@ -111,6 +111,13 @@ def save(cursor, kind: str, key: str, uid: int, value: dict, *, created=None, up
     catalogue(cursor, kind, key, uid, value, created, updated, deleted)
 
 
+def learning_history(cursor, uid, record_id):
+    cursor.execute("SELECT content FROM video_summaries WHERE user_id=%s AND parse_record_id=%s "
+                   "AND deleted=FALSE AND status IN ('finished','cancelled','failed') "
+                   "ORDER BY updated_at DESC LIMIT 12", (uid, record_id))
+    return [json.loads(row["content"]) for row in cursor.fetchall()]
+
+
 def recent(cursor, uid: int, *, lock=False) -> list[dict]:
     cursor.execute("SELECT link_id AS id,url,submitted_at FROM video_recent_links WHERE user_id=%s ORDER BY submitted_at DESC,url_hash DESC LIMIT 5" +
                    (" FOR UPDATE" if lock else ""), (uid,))

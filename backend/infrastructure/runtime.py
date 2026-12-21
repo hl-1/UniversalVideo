@@ -10,23 +10,38 @@ def executable_name(name: str) -> str:
     return f"{name}.exe" if sys.platform == "win32" else name
 
 
+def missing_media_tools(directory: Path) -> list[str]:
+    names = (executable_name("ffmpeg"), executable_name("ffprobe"))
+    return [name for name in names if not (directory / name).is_file()]
+
+
+def require_media_tools(directory: Path) -> None:
+    missing = missing_media_tools(directory)
+    if missing:
+        raise RuntimeError(f"音频工具目录 {directory} 缺少 {'、'.join(missing)}。"
+                           "请将 VIDEODREAM_FFMPEG_DIR 指向包含 ffmpeg 和 ffprobe 的目录并重启后端。")
+
+
 def ffmpeg_directory() -> Path:
     configured = os.environ.get("VIDEODREAM_FFMPEG_DIR")
     if configured:
         return Path(configured).expanduser()
-    location = shutil.which("ffmpeg") or shutil.which("ffprobe")
-    if location:
-        return Path(location).parent
+    locations = [Path(found).parent for name in ("ffmpeg", "ffprobe") if (found := shutil.which(name))]
     if sys.platform == "win32":
-        candidates = (Path(r"C:\softWare\environment\ffmpeg"),)
+        shared = Path(__file__).resolve().parents[3] / "dev-infra/tools/media/ffmpeg/binaries/bin"
+        candidates = (shared, Path(r"C:\softWare\environment\ffmpeg"))
     elif sys.platform == "darwin":
         candidates = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
     else:
         candidates = (Path("/usr/bin"), Path("/usr/local/bin"))
-    for directory in candidates:
-        if any((directory / executable_name(name)).is_file() for name in ("ffmpeg", "ffprobe")):
+    partial = None
+    for directory in dict.fromkeys([*locations, *candidates]):
+        missing = missing_media_tools(directory)
+        if not missing:
             return directory
-    return candidates[0]
+        if len(missing) == 1 and partial is None:
+            partial = directory
+    return partial or (locations[0] if locations else candidates[0])
 
 
 def node_executable() -> Path | None:

@@ -3,10 +3,12 @@ import { extractHttpUrl } from '../../shared/utils/downloadInput.ts'
 import { readApiError } from '../../shared/api/client.ts'
 import { filterMindMapTask, type MindMapTask } from './mindMap.ts'
 import type { MapView } from './videoHistory'
-import type { ParseResult, SummaryTaskResult, SummaryTab } from './types'
+import type { AudioSettings, LearningSettings, ParseResult, SummaryTaskResult, SummaryTab } from './types'
 import type { BilibiliChoice } from './useBilibiliSession'
 
 type SummaryContext = {
+  learning: LearningSettings
+  audio: AudioSettings
   url: Ref<string>
   parseResult: Ref<ParseResult | null>
   activeRecordId: Ref<string>
@@ -75,21 +77,34 @@ export function useVideoSummary(context: SummaryContext) {
     }
   }
 
-  async function startSummary() {
+  async function startSummary(retryId?: string, reproof = false) {
     const target = parseResult.value?.webpage_url || extractHttpUrl(url.value)
     if (!target || loadingSummary.value) return
     const revision = revisions.record
     const selection = ++revisions.summary
     revisions.map++
     const recordId = activeRecordId.value
-    const withMindMap = generateMindMap.value
+    const settings = context.learning
+    const bilingual = settings?.enabled || Boolean(retryId)
+    const withMindMap = retryId ? false : bilingual ? settings.map : generateMindMap.value
+    const track = parseResult.value?.formats.find(f => f.format_id === context.audio?.track)
+    const trackLanguage = track?.language && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(track.language) ? track.language : 'auto'
+    const options = bilingual ? {
+      generation_mode: 'bilingual', source_language: settings.language === 'auto' ? trackLanguage : settings.language,
+      target_language: 'zh-CN', word_target: settings.wordTarget ?? 110,
+      proofread: reproof || settings.proofread, reproof, allow_speech: ['auto','hybrid'].includes(settings.source) && settings.allowSpeech,
+      subtitle_region: settings.region, crop_top: settings.region === 'custom' ? settings.top : 70,
+      crop_bottom: settings.region === 'custom' ? settings.bottom : 100,
+      transcript_source: settings.source, generate_summary: settings.summary,
+      audio_track_id: context.audio.track || undefined, retry_task_id: retryId,
+    } : {}
     errorMessage.value = ''
     saveMessage.value = ''
     loadingSummary.value = true
     summaryTask.value = null
     mindMapTask.value = null
     previousMindMap.value = null; currentMapView.value = null
-    summaryTab.value = 'summary'
+    summaryTab.value = bilingual ? 'transcript' : 'summary'
     stopSummaryPolling()
     stopMindMapPolling()
 
@@ -100,7 +115,7 @@ export function useVideoSummary(context: SummaryContext) {
         response = await fetch('/api/summaries', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: target, parse_record_id: recordId || undefined, generate_mind_map: withMindMap, bilibili_subtitle_policy: policy }),
+          body: JSON.stringify({ ...options, url: target, parse_record_id: recordId || undefined, generate_mind_map: withMindMap, bilibili_subtitle_policy: policy }),
         })
         if (revision !== revisions.record || selection !== revisions.summary) return
         if (response.status !== 409) break

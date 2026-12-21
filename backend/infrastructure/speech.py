@@ -29,6 +29,7 @@ class SpeechSegment:
     start: float
     end: float
     text: str
+    precise: bool = True
 
 
 def _clean_text(text: str) -> str:
@@ -56,7 +57,7 @@ def response_segments(payload: dict, start: float, duration: float) -> list[Spee
         return sorted(result, key=lambda item: item.start)
     cleaned = _clean_text(text)
     # Text-only providers have chunk timestamps, not sentence-level alignment.
-    return [SpeechSegment(start, start + duration, cleaned)] if cleaned else []
+    return [SpeechSegment(start, start + duration, cleaned, False)] if cleaned else []
 
 
 def _wait_retry(seconds: float, checkpoint: Callable[[], None]):
@@ -75,7 +76,7 @@ def transcribe_chunk(path: Path, config: dict, *, checkpoint: Callable[[], None]
             with generation.provider_slot(checkpoint), path.open("rb") as audio:
                 response = requests.post(
                     endpoint, headers={"Authorization": "Bearer " + config["api_key"]},
-                    data={"model": config["model"]}, files={"file": (path.name, audio, "audio/wav")},
+                    data={"model": config["model"], **config.get("transcription_options", {})}, files={"file": (path.name, audio, "audio/wav")},
                     timeout=(10, 120), allow_redirects=False,
                 )
         except requests.RequestException as exc:
@@ -148,9 +149,17 @@ def transcribe_video(
     *, url: str, title: str, task_id: str, work_root: Path, ffmpeg_dir: Path, options: dict,
     progress: Callable[[float, str], None], checkpoint: Callable[[], None],
     direct: bool = False, expected_duration: float | None = None,
-    timer=None,
+    timer=None, language=None, metadata=None, reusable_audio=None, on_chunk=None,
 ) -> list[SpeechSegment]:
     config = ai.load_config("speech")
+    if language:
+        settings = {} if language == "auto" else {"language": language.split("-")[0]}
+        if config["model"] == "whisper-1":
+            settings["response_format"] = "verbose_json"
+            if language == "en":
+                settings["prompt"] = "English conversation. Keep punctuation, contractions and times such as 8:30."
+        config = dict(config, transcription_options=settings)
+    languages = {}
     if not config.get("base_url"):
         raise RuntimeError("请配置语音转写服务地址。")
     if expected_duration and expected_duration > MAX_AUDIO_SECONDS:
@@ -171,11 +180,21 @@ def transcribe_video(
             checkpoint()
             progress(12 + value * 0.14, "无可用字幕 · " + message)
         try:
-            source = download_audio(
-                url=url, title=title, task_id=task_id, output_format="m4a", download_dir=work,
-                ffmpeg_dir=ffmpeg_dir, options=options, progress=download_progress,
-                direct=direct, expected_duration=expected_duration, phase=phase,
-            )
+            source = None
+            if reusable_audio:
+                # Pin the file in this job before device delivery cleanup can unlink it.
+                pinned = work / ("reused" + reusable_audio.suffix)
+                try:
+                    pinned.hardlink_to(reusable_audio)
+                    source = pinned
+                except OSError:
+                    pass
+            if source is None:
+                source = download_audio(
+                    url=url, title=title, task_id=task_id, output_format="m4a", download_dir=work,
+                    ffmpeg_dir=ffmpeg_dir, options=options, progress=download_progress,
+                    direct=direct, expected_duration=expected_duration, phase=phase,
+                )
         except BaseException:
             if timer and active_phase:
                 timer.stop(active_phase, "failed")
@@ -199,6 +218,10 @@ def transcribe_video(
             with timer.stage(identity, f"转写分段 {index + 1}", "asr") if timer else nullcontext():
                 payload = transcribe_chunk(path, config, checkpoint=checkpoint,
                     on_metric=lambda event, value: timer.metric("asr", event, value) if timer else None)
+            if isinstance(payload.get("language"), str) and payload["language"]:
+                languages[index] = payload["language"]
+            elif tag := re.search(r"<\|(en|zh|ja|ko|yue)\|>", payload.get("text", "")):
+                languages[index] = tag[1]
             path.unlink()
             return response_segments(payload, start, length)
         def completed(done, total):
@@ -210,8 +233,11 @@ def transcribe_video(
             if timer:
                 timer.update("asr", total_units=len(chunks))
             batches = generation.bounded_map(transcribe, enumerate(chunks), executor=generation.speech_executor,
-                workers=3, checkpoint=checkpoint, progress=completed)
+                workers=3, checkpoint=checkpoint, progress=completed, on_ordered=on_chunk)
         segments = [segment for batch in batches for segment in batch]
         if not segments:
             raise RuntimeError("语音转写未识别到有效内容，请确认视频包含清晰人声。")
+        if metadata is not None:
+            metadata.update(precise=all(s.precise for s in segments),
+                            language=languages[min(languages)] if languages else None)
         return segments

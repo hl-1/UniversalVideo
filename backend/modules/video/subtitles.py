@@ -67,7 +67,7 @@ def _clean_subtitle_text(value: str) -> str:
     return text
 
 
-def _dedupe_segments(segments: list[video_schemas.SubtitleSegment]) -> list[video_schemas.SubtitleSegment]:
+def _dedupe_segments(segments: list[video_schemas.SubtitleSegment], *, learning=False) -> list[video_schemas.SubtitleSegment]:
     deduped: list[video_schemas.SubtitleSegment] = []
     previous_key = ""
     for segment in sorted(segments, key=lambda item: item.start):
@@ -76,7 +76,7 @@ def _dedupe_segments(segments: list[video_schemas.SubtitleSegment]) -> list[vide
             continue
         key = f"{round(segment.start, 1)}:{clean_text}"
         repeated_text = deduped and deduped[-1].text == clean_text
-        if key == previous_key or repeated_text:
+        if key == previous_key or (repeated_text and not learning):
             continue
         previous_key = key
         deduped.append(
@@ -90,7 +90,7 @@ def _dedupe_segments(segments: list[video_schemas.SubtitleSegment]) -> list[vide
     return deduped
 
 
-def _parse_vtt_or_srt(content: str) -> list[video_schemas.SubtitleSegment]:
+def _parse_vtt_or_srt(content: str, *, learning=False) -> list[video_schemas.SubtitleSegment]:
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n{2,}", normalized)
     segments: list[video_schemas.SubtitleSegment] = []
@@ -119,10 +119,10 @@ def _parse_vtt_or_srt(content: str) -> list[video_schemas.SubtitleSegment]:
                 text=text,
             )
         )
-    return _dedupe_segments(segments)
+    return _dedupe_segments(segments, learning=learning)
 
 
-def _json3_events_to_segments(events: list[dict[str, Any]]) -> list[video_schemas.SubtitleSegment]:
+def _json3_events_to_segments(events: list[dict[str, Any]], *, learning=False) -> list[video_schemas.SubtitleSegment]:
     segments: list[video_schemas.SubtitleSegment] = []
     for event in events:
         start_ms = event.get("tStartMs")
@@ -141,10 +141,10 @@ def _json3_events_to_segments(events: list[dict[str, Any]]) -> list[video_schema
                 text=text,
             )
         )
-    return _dedupe_segments(segments)
+    return _dedupe_segments(segments, learning=learning)
 
 
-def _bilibili_json_body_to_segments(body: list[dict[str, Any]]) -> list[video_schemas.SubtitleSegment]:
+def _bilibili_json_body_to_segments(body: list[dict[str, Any]], *, learning=False) -> list[video_schemas.SubtitleSegment]:
     segments: list[video_schemas.SubtitleSegment] = []
     for item in body:
         start_value = item.get("from")
@@ -164,10 +164,10 @@ def _bilibili_json_body_to_segments(body: list[dict[str, Any]]) -> list[video_sc
                 text=str(item.get("content") or ""),
             )
         )
-    return _dedupe_segments(segments)
+    return _dedupe_segments(segments, learning=learning)
 
 
-def _parse_subtitle_content(content: str, ext: str) -> list[video_schemas.SubtitleSegment]:
+def _parse_subtitle_content(content: str, ext: str, *, learning=False) -> list[video_schemas.SubtitleSegment]:
     normalized_ext = ext.lower()
     if normalized_ext in {"json", "json3"}:
         try:
@@ -175,14 +175,14 @@ def _parse_subtitle_content(content: str, ext: str) -> list[video_schemas.Subtit
             if isinstance(payload, dict):
                 events = payload.get("events")
                 if isinstance(events, list):
-                    return _json3_events_to_segments(events)
+                    return _json3_events_to_segments(events, learning=learning)
                 body = payload.get("body")
                 if isinstance(body, list):
-                    return _bilibili_json_body_to_segments(body)
+                    return _bilibili_json_body_to_segments(body, learning=learning)
         except json.JSONDecodeError:
             return []
         return []
-    return _parse_vtt_or_srt(content)
+    return _parse_vtt_or_srt(content, learning=learning)
 
 
 def _language_rank(language: str) -> tuple[int, str]:
@@ -204,8 +204,18 @@ def _format_rank(ext: str) -> int:
         return len(video_constants.SUBTITLE_FORMAT_PRIORITY)
 
 
-def _select_subtitle(info: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+def base_language(value):
+    return str(value or "").lower().removeprefix("ai-").split("-")[0]
+
+
+def _select_subtitle(info: dict[str, Any], wanted=None) -> tuple[str, str, dict[str, Any]] | None:
     candidates: list[tuple[tuple[int, str, int], str, str, dict[str, Any]]] = []
+    if wanted == "auto":
+        original_tracks = {base_language(key) for key in (info.get("automatic_captions") or {})
+                           if str(key).endswith("-orig")}
+        wanted = info.get("language") or (original_tracks.pop() if len(original_tracks) == 1 else None)
+        if not wanted:
+            return None
     for source_key, source_label in (("subtitles", "manual"), ("automatic_captions", "automatic")):
         subtitle_map = info.get(source_key)
         if not isinstance(subtitle_map, dict):
@@ -215,15 +225,23 @@ def _select_subtitle(info: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | 
                 continue
             if not isinstance(formats, list):
                 continue
+            if wanted and base_language(language) != base_language(wanted):
+                continue
             language_rank = _language_rank(str(language))
             for item in formats:
                 if not isinstance(item, dict) or not item.get("url"):
+                    continue
+                if wanted and ("tlang=" in item["url"] or item.get("is_translated")):
                     continue
                 ext = str(item.get("ext") or "").lower()
                 candidates.append(((*language_rank, _format_rank(ext)), str(language), source_label, item))
     if not candidates:
         return None
-    _, language, source, subtitle = sorted(candidates, key=lambda item: item[0])[0]
+    if wanted:
+        candidates.sort(key=lambda item: (item[2] != "manual", item[0]))
+    else:
+        candidates.sort(key=lambda item: item[0])
+    _, language, source, subtitle = candidates[0]
     return language, source, subtitle
 
 
@@ -310,7 +328,7 @@ def _extract_bilibili_browser_cookie_header() -> str:
 
 def _extract_bilibili_api_summary_source(
     url: str,
-    *, cookie_header: str = "", strict: bool = False,
+    *, cookie_header: str = "", strict: bool = False, wanted=None,
 ) -> tuple[dict[str, Any], str, str, list[video_schemas.SubtitleSegment]] | None:
     if strict and (urlparse(url).hostname or "").lower() == "b23.tv":
         try:
@@ -417,20 +435,36 @@ def _extract_bilibili_api_summary_source(
             if strict:
                 raise BilibiliSubtitleError("B站返回的字幕地址无效，请稍后重试。")
             return None
-        subtitle = sorted(candidates, key=lambda item: _language_rank(str(item.get("lan") or "")))[0]
+        if wanted:
+            # A translated subtitle or the upload title cannot identify the spoken language.
+            if wanted == "auto":
+                detected = {base_language(i.get("lan")) for i in candidates
+                            if str(i.get("lan", "")).startswith("ai-") and not i.get("ai_status") and not i.get("is_translated")}
+                if len(detected) != 1:
+                    return None
+                wanted = detected.pop()
+            candidates = [i for i in candidates if base_language(i.get("lan")) == base_language(wanted)
+                          and not i.get("is_translated")]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: _bilibili_subtitle_source(item) != "manual")
+            subtitle = candidates[0]
+        else:
+            subtitle = sorted(candidates, key=lambda item: _language_rank(str(item.get("lan") or "")))[0]
         subtitle_url = str(subtitle["subtitle_url"])
         if subtitle_url.startswith("//"):
             subtitle_url = "https:" + subtitle_url
         # The subtitle CDN must never receive Bilibili account credentials.
         subtitle_response = requests.get(subtitle_url, headers={k: v for k, v in headers.items() if k != "Cookie"}, timeout=(10, 45))
         subtitle_response.raise_for_status()
-        segments = _parse_subtitle_content(subtitle_response.text, "json")
+        segments = _parse_subtitle_content(subtitle_response.text, "json", learning=bool(wanted))
         if not segments:
             if strict:
                 raise BilibiliSubtitleError("B站字幕下载成功但内容无效，请稍后重试。")
             return None
         owner = view_data.get("owner") if isinstance(view_data.get("owner"), dict) else {}
         info = {
+            "duration": page.get("duration"),
             "title": str(view_data.get("title") or "B站视频"),
             "uploader": str(owner.get("name") or ""),
             "webpage_url": url,
@@ -444,9 +478,9 @@ def _extract_bilibili_api_summary_source(
         return None
 
 
-def _extract_summary_source(url: str, *, speech_fallback: Callable | None = None) -> tuple[dict[str, Any], str, str, list[video_schemas.SubtitleSegment]]:
+def _extract_summary_source(url: str, *, speech_fallback: Callable | None = None, wanted=None) -> tuple[dict[str, Any], str, str, list[video_schemas.SubtitleSegment]]:
     if video_urls._is_bilibili_url(url):
-        platform_source = _extract_bilibili_api_summary_source(url)
+        platform_source = _extract_bilibili_api_summary_source(url, wanted=wanted) if wanted else _extract_bilibili_api_summary_source(url)
         if platform_source:
             return platform_source
     options = {
@@ -468,7 +502,7 @@ def _extract_summary_source(url: str, *, speech_fallback: Callable | None = None
     if not isinstance(info, dict):
         raise RuntimeError("无法解析视频信息。")
 
-    selected = _select_subtitle(info)
+    selected = _select_subtitle(info, wanted) if wanted else _select_subtitle(info)
     if not selected:
         if speech_fallback:
             return speech_fallback(info)
@@ -477,7 +511,7 @@ def _extract_summary_source(url: str, *, speech_fallback: Callable | None = None
         raise RuntimeError("没有找到可用字幕。")
     language, source, subtitle = selected
     content, ext = _download_subtitle(subtitle, info.get("webpage_url") or url)
-    segments = _parse_subtitle_content(content, ext)
+    segments = _parse_subtitle_content(content, ext, learning=bool(wanted))
     if not segments:
         if speech_fallback:
             return speech_fallback(info)

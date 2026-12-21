@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { saveRemoteFile } from '../../shared/downloads'
+import BilingualTranscript from './components/BilingualTranscript.vue'
+import BilingualSummary from './components/BilingualSummary.vue'
 import MindMapCanvas from './components/MindMapCanvas.vue'
 import ExecutionTiming from './components/ExecutionTiming.vue'
 import BilibiliLoginDialog from './components/BilibiliLoginDialog.vue'
@@ -15,6 +17,7 @@ import { bilibiliQualityOptions } from './videoFormats'
 const emit = defineEmits<{ back: []; activate: [] }>()
 const returnMusicCenter = () => { resetPreview(); emit('back') }
 const {
+  audio, learning, audioTracks, playbackTime,
   bilibiliStatus, bilibiliDialog, bilibiliForSummary, bilibiliSpeechOnly, bilibiliBusy, bilibiliError, bilibiliQr,
   openBilibiliLogin, refreshBilibiliQr, closeBilibiliLogin, disconnectBilibili,
   loadingFormats, refreshBilibiliFormats,
@@ -111,6 +114,16 @@ const {
   videoWorkspace,
   viewSaveStatus,
 } = useVideoWorkspace(returnMusicCenter, () => emit('activate'))
+
+const manuscript = computed(() => summaryTask.value?.result?.bilingual)
+async function cancelLearning() {
+  const id = summaryTask.value?.task_id
+  if (!id) return
+  try {
+    const res = await fetch('/api/summaries/' + id + '/cancel', { method: 'POST' })
+    if (!res.ok) throw new Error()
+  } catch { if (id === summaryTask.value?.task_id) errorMessage.value = '未能取消文稿任务，请刷新后重试。' }
+}
 
 // 暂停和刷新恢复后仍保留进度卡片，保存完成由服务端确认决定。
 const showingDownloadProgress = computed(() => savingFile.value || Boolean(downloadProgress.value
@@ -319,7 +332,25 @@ defineExpose({ open })
                 <button type="button" class="secondary-action compact" @click="startPreview()">重试播放</button>
               </div>
               <p v-if="previewNotice" class="video-record-message" role="status">{{ previewNotice }}<button v-if="silentPreviewUrl" type="button" class="secondary-action compact" @click="continueSilentPreview">继续无声预览</button></p>
-              <div v-if="isBilibili" ref="qualityRoot" class="quality-select" @keydown="qualityKeydown" @focusout="leaveQualityMenu">
+              <div class="study-switch" role="group" aria-label="下载类型">
+                <button :aria-pressed="!audio.enabled" :disabled="loadingDownload || savingFile" @click="audio.enabled = false"><Video :size="16"/> 视频下载</button>
+                <button :aria-pressed="audio.enabled" :disabled="loadingDownload || savingFile" @click="audio.enabled = true"><Music2 :size="16"/> 音频下载</button>
+              </div>
+              <label v-if="(audio.enabled || learning.enabled) && audioTracks.length" class="format-select">
+                <span>下载和转写音轨</span>
+                <select v-model="audio.track" :disabled="loadingDownload || !canSummarize">
+                  <option value="">自动选择最佳音轨</option>
+                  <option v-for="f in audioTracks" :key="f.format_id" :value="f.format_id">{{ f.language || '语言未标注' }} · {{ f.label }}</option>
+                </select>
+              </label>
+              <label v-if="audio.enabled" class="format-select">
+                <span>音频格式</span>
+                <select v-model="audio.format" :disabled="loadingDownload">
+                  <option value="mp3">MP3 · 推荐</option><option value="m4a">M4A</option><option value="original">原始音频 · 合并源转 M4A</option>
+                </select>
+                <small>仅保存原声音频到本机，保留背景音。</small>
+              </label>
+              <div v-else-if="isBilibili" ref="qualityRoot" class="quality-select" @keydown="qualityKeydown" @focusout="leaveQualityMenu">
                 <span class="quality-caption">下载画质</span>
                 <button ref="qualityTrigger" type="button" class="quality-trigger" :disabled="loadingFormats"
                   aria-label="下载画质" aria-haspopup="listbox" :aria-expanded="qualityMenuOpen" :aria-controls="qualityMenuId"
@@ -345,15 +376,59 @@ defineExpose({ open })
                   </option>
                 </select>
               </label>
-              <p v-if="isBilibili" class="quality-audio-hint">自动合并音视频，保存为一个带声音的视频文件。</p>
-              <select v-model="downloadDestination" :disabled="loadingDownload || savingFile" aria-label="下载保存目标"><option value="device">保存到本机</option><option value="library">保存到云端资料库</option></select>
+              <p v-if="isBilibili && !audio.enabled" class="quality-audio-hint">自动合并音视频，保存为一个带声音的视频文件。</p>
+              <select v-if="!audio.enabled" v-model="downloadDestination" :disabled="loadingDownload || savingFile" aria-label="下载保存目标"><option value="device">保存到本机</option><option value="library">保存到云端资料库</option></select>
               <button class="primary-action" :disabled="!canDownload" @click="startDownload">
-                {{ loadingDownload ? '下载处理中' : downloadDestination === 'library' ? '保存到云端资料库' : '选择位置并下载' }}
+                {{ loadingDownload ? '下载处理中' : audio.enabled ? '下载原声音频' : downloadDestination === 'library' ? '保存到云端资料库' : '选择位置并下载' }}
               </button>
-              <button class="secondary-action full-width" :disabled="!canSummarize" @click="startSummary">
-                {{ loadingSummary ? '启动生成中' : generateMindMap ? '生成总结与思维导图' : '生成 AI 总结' }}
+              <div class="study-switch" role="group" aria-label="AI 内容生成">
+                <button :aria-pressed="!learning.enabled" @click="learning.enabled = false">视频总结</button>
+                <button :aria-pressed="learning.enabled" @click="learning.enabled = true">双语文稿</button>
+              </div>
+              <template v-if="learning.enabled">
+                <div class="study-fields">
+                  <label>原文语言 → 简体中文
+                    <select v-model="learning.language">
+                      <option value="auto">自动识别原语言</option><option value="en">英语</option><option value="ja">日语</option>
+                      <option value="ko">韩语</option><option value="zh">中文</option><option value="fr">法语</option><option value="es">西班牙语</option>
+                    </select>
+                  </label>
+                  <label>文稿来源
+                    <select v-model="learning.source">
+                      <option value="hybrid">智能混合 · 推荐（需授权）</option><option value="auto">自动 · 原语言字幕优先</option><option value="subtitle">仅平台字幕</option><option value="ocr">画面字幕 OCR</option><option value="speech">快速音频转写</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="study-fields">
+                  <label>学习段落长度
+                    <select :value="learning.wordTarget ?? 110" @change="learning.wordTarget = Number(($event.target as HTMLSelectElement).value) as 60 | 110 | 150">
+                      <option value="110">智能段落 · 约 110 词</option>
+                      <option value="60">短段落 · 约 60 词</option>
+                      <option value="150">长段落 · 约 150 词</option>
+                    </select>
+                  </label>
+                </div>
+                <div v-if="['auto','ocr','hybrid'].includes(learning.source)" class="study-fields">
+                  <label>画面识别区域<select v-model="learning.region">
+                    <option value="auto">自动 · 下半屏查找字幕</option><option value="bottom">底部 28%</option><option value="custom">自定义高度范围</option>
+                  </select></label>
+                  <template v-if="learning.region === 'custom'">
+                    <label>距顶部起点 (%)<input v-model.number="learning.top" type="number" min="0" max="95"/></label>
+                    <label>距顶部终点 (%)<input v-model.number="learning.bottom" type="number" min="5" max="100"/></label>
+                  </template>
+                </div>
+                <small v-if="['auto','ocr','hybrid'].includes(learning.source)">本机读取视频画面识别字幕，文字会发送至已配置的翻译服务。画面时间为采样估计。</small>
+                <label v-if="learning.source === 'hybrid'" class="generation-option"><input v-model="learning.allowSpeech" type="checkbox"/>允许将音频发送至语音服务（可能计费）。优先复用已有转写，画面识别限时辅助。</label>
+                <label v-if="learning.source === 'auto'" class="generation-option"><input v-model="learning.allowSpeech" type="checkbox"/>允许无字幕时转写，并将 ≥30 秒的字幕空白段发送至语音服务补录</label>
+                <small v-if="learning.source === 'speech'">转写会将音频发送至已配置的语音服务。</small>
+                <label class="generation-option"><input v-model="learning.proofread" type="checkbox"/>校对英文标点、时间与对话断句</label>
+                <label class="generation-option"><input v-model="learning.summary" type="checkbox"/>同时生成双语总结</label>
+                <label class="generation-option"><input v-model="learning.map" type="checkbox"/>同时生成思维导图</label>
+              </template>
+              <button class="secondary-action full-width" :disabled="!canSummarize || (learning.enabled && learning.source === 'hybrid' && !learning.allowSpeech)" @click="startSummary()">
+                {{ loadingSummary ? '启动生成中' : learning.enabled ? '生成双语学习文稿' : generateMindMap ? '生成总结与思维导图' : '生成 AI 总结' }}
               </button>
-              <label class="generation-option"><input v-model="generateMindMap" type="checkbox" :disabled="!canSummarize" />同时生成思维导图</label>
+              <label v-if="!learning.enabled" class="generation-option"><input v-model="generateMindMap" type="checkbox" :disabled="!canSummarize" />同时生成思维导图</label>
               <div v-if="sourceHost === 'bilibili.com' || sourceHost.endsWith('.bilibili.com') || sourceHost === 'b23.tv'" class="bili-binding">
                 <span>{{ bilibiliStatus.bound ? `B站已连接 · ${bilibiliStatus.nickname}` : 'B站未连接' }}</span>
                 <button :disabled="loadingFormats || loadingParse" @click="refreshBilibiliFormats">{{ loadingFormats ? '刷新中…' : '刷新画质' }}</button>
@@ -370,12 +445,14 @@ defineExpose({ open })
           <ExecutionTiming v-if="summaryTask" :summary="summaryTask" :map="mindMapTask" :render-ms="mapRenderMs" :fetch-ms="statusFetchMs" />
           <div v-if="summaryTask" class="summary-card" :class="`tone-${summaryTone}`">
             <div class="task-head">
-              <span>{{ summaryTask.status === 'finished' ? '总结完成' : summaryTask.status === 'failed' ? '总结失败' : '正在总结' }}</span>
+              <span v-if="summaryTask.generation_mode === 'bilingual'">双语文稿 · {{ ({pending:'排队中',running:'生成中',failed:'失败',finished:'完成',cancelled:'已取消'})[summaryTask.status] }}</span>
+              <span v-else>{{ summaryTask.status === 'finished' ? '总结完成' : summaryTask.status === 'failed' ? '总结失败' : '正在总结' }}</span>
               <strong>{{ Math.round(summaryTask.progress) }}%</strong>
             </div>
             <div class="progress-track">
               <span :style="{ width: `${Math.max(4, summaryTask.progress)}%` }"></span>
             </div>
+            <button v-if="summaryTask.generation_mode === 'bilingual' && ['pending','running'].includes(summaryTask.status)" class="secondary-action compact" @click="cancelLearning">取消生成</button>
             <p class="summary-message">{{ summaryTask.error || summaryTask.message }}</p>
             <div v-if="summaryVersions.length > 1" class="video-version-controls"><label>总结版本<select :value="summaryTask.task_id" aria-label="总结版本" @change="selectSummary"><option v-for="item in summaryVersions" :key="item.task_id" :value="item.task_id">{{ new Date(item.created_at * 1000).toLocaleString() }} · {{ item.status === 'finished' ? '完成' : item.status === 'failed' ? '失败' : item.status === 'cancelled' ? '已取消' : '处理中' }}</option></select></label></div>
 
@@ -383,21 +460,27 @@ defineExpose({ open })
               <div v-if="summaryTask.result" class="summary-meta">
                 <span>{{ summaryTask.result.source }}</span>
                 <span>{{ summaryTask.result.language }}</span>
-                <span>{{ summaryTask.result.transcript.length }} 段文本</span>
+                <span>{{ manuscript?.paragraphs.length ?? summaryTask.result.transcript.length }} 段文本</span>
               </div>
               <div v-if="summaryTask.result" class="summary-actions">
-                <a v-if="summaryTask.result.markdown_url" :href="summaryTask.result.markdown_url" download @click.prevent="saveRemoteFile(summaryTask.result.markdown_url!, 'summary.md').catch(e => errorMessage = e.message)">下载 Markdown</a>
-                <a v-if="summaryTask.result.json_url" :href="summaryTask.result.json_url" download @click.prevent="saveRemoteFile(summaryTask.result.json_url!, 'summary.json').catch(e => errorMessage = e.message)">下载 JSON</a>
+                <a v-if="summaryTask.result.markdown_url" :href="summaryTask.result.markdown_url" download @click.prevent="saveRemoteFile(summaryTask.result.markdown_url!, manuscript ? summaryTask.result.title + '_双语文稿.md' : 'summary.md').catch(e => errorMessage = e.message)">下载 Markdown</a>
+                <a v-if="summaryTask.result.json_url" :href="summaryTask.result.json_url" download @click.prevent="saveRemoteFile(summaryTask.result.json_url!, manuscript ? summaryTask.result.title + '_双语文稿.json' : 'summary.json').catch(e => errorMessage = e.message)">下载 JSON</a>
               </div>
+              <p v-for="warning in manuscript?.warnings" :key="warning" role="status">{{ warning }}</p>
+              <button v-if="manuscript && manuscript.extraction_complete !== false && canSummarize" class="secondary-action compact" @click="startSummary(summaryTask.task_id, true)">用原文重新校对及翻译</button>
+              <button v-if="manuscript && manuscript.extraction_complete !== false && (manuscript.warnings.some(w => /重试|缺少译文/.test(w)) || ['failed','cancelled'].includes(summaryTask.status))" :disabled="!canSummarize" class="secondary-action compact" @click="startSummary(summaryTask.task_id)">重试未完成部分</button>
               <div class="summary-tabs" role="tablist" aria-label="总结视图">
-                <button type="button" role="tab" :aria-selected="summaryTab === 'summary'" @click="summaryTab = 'summary'">总结</button>
-                <button type="button" role="tab" :aria-selected="summaryTab === 'transcript'" @click="summaryTab = 'transcript'">字幕与转写</button>
+                <button type="button" role="tab" :aria-selected="summaryTab === 'summary'" @click="summaryTab = 'summary'">{{ manuscript ? '双语总结' : '总结' }}</button>
+                <button type="button" role="tab" :aria-selected="summaryTab === 'transcript'" @click="summaryTab = 'transcript'">{{ manuscript ? '双语文稿' : '字幕与转写' }}</button>
                 <button type="button" role="tab" :aria-selected="summaryTab === 'mind-map'" @click="summaryTab = 'mind-map'">思维导图</button>
               </div>
               <section v-if="summaryTab === 'summary'" class="summary-text" aria-label="AI 总结">
-                <pre v-if="summaryTask.result">{{ plainMarkdown(summaryTask.result.summary_markdown) }}</pre>
+                <BilingualSummary v-if="manuscript" :data="manuscript" />
+                <pre v-else-if="summaryTask.result">{{ plainMarkdown(summaryTask.result.summary_markdown) }}</pre>
                 <p v-else>{{ summaryTask.error || summaryTask.message }}</p>
               </section>
+              <BilingualTranscript v-else-if="summaryTab === 'transcript' && manuscript && summaryTask.result" :key="summaryTask.task_id"
+                :data="manuscript" :title="summaryTask.result.title" :video="previewVideoRef" :time="playbackTime" @seek="seekToTimestamp" />
               <section v-else-if="summaryTab === 'transcript'" class="transcript-list" aria-label="字幕文本">
                 <div v-for="item in summaryTask.result?.transcript.slice(0, 80) || []" :key="`${item.timestamp}-${item.text}`">
                   <time>{{ item.timestamp }}</time>
