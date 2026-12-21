@@ -1,17 +1,11 @@
 import json
 import re
-from urllib.parse import urlparse
 from openai import OpenAI
 from .summary import _model_request_options, _single_model_completion
 
 
-def complete(config, instruction, data, *, translating=False):
+def complete(config, instruction, data):
     options = _model_request_options(config)
-    host = urlparse(config.get("base_url") or "").hostname
-    if translating and host in {"api.siliconflow.cn", "api.siliconflow.com"} and config.get("model") in {
-        "deepseek-ai/DeepSeek-V4.1-Flash", "Pro/deepseek-ai/DeepSeek-V4.1-Flash"
-    }:
-        options = {"extra_body": {"enable_thinking": False}}
     client = OpenAI(api_key=config["api_key"], base_url=config.get("base_url") or None,
                     timeout=180, max_retries=0)
     response = _single_model_completion(client, model=config["model"], temperature=0.2,
@@ -47,7 +41,7 @@ def translate(config, batch, context, *, proofread=False, cues=None):
         instruction += 'translation 返回译文字符串。'
         rows = [{"id": p.id, "text": p.original} for p in batch]
     text = complete(config, instruction + '结合上下文逐段翻译为自然的简体中文，保留语气和口语含义。仅翻译 rows，严格返回 JSON 对象数组，每个对象带原 id 和 translation，不得遗漏、合并或新增编号。',
-                    {"context": context, "rows": rows}, translating=True)
+                    {"context": context, "rows": rows})
     items = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text))
     if not isinstance(items, list) or len(items) != len(batch):
         raise ValueError("翻译段数不一致")

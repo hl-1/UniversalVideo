@@ -97,8 +97,8 @@ class LearningTests(unittest.TestCase):
         task.learning.generate_summary = False
         task.transcript = [schemas.SubtitleSegment(start=i, end=i+1, timestamp=str(i),
             text="We have a little time to talk about this today.") for i in range(176)]
-        def complete(config, instruction, payload, **kwargs):
-            self.assertTrue(kwargs["translating"])
+        def complete(config, instruction, payload):
+            self.assertIn("翻译", instruction)
             return json.dumps([{"id":r["id"], "translation":["译。"] * len(r["text"])} for r in payload["rows"]])
         with patch.object(translation,"complete",side_effect=complete) as model:
             data = bilingual.generate(task,"en","manual",{"model":"test"}).bilingual
@@ -117,10 +117,20 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(len(data.paragraphs),1)
         self.assertEqual(data.paragraphs[0].end,rows[-1].end)
 
-    def test_thinking_disabled_only_for_translation(self):
-        config = dict(model="deepseek-ai/DeepSeek-V4.1-Flash",base_url="https://api.siliconflow.cn/v1",api_key="test")
-        with patch.object(translation,"OpenAI"), patch.object(translation,"_single_model_completion") as client:
-            translation.complete(config,"translate",[],translating=True)
-            self.assertFalse(client.call_args.kwargs["extra_body"]["enable_thinking"])
-            translation.complete(config,"summary",[])
-            self.assertNotIn("extra_body",client.call_args.kwargs)
+    def test_translation_and_summary_follow_text_options(self):
+        base = dict(model="deepseek-ai/DeepSeek-V4.1-Flash",
+                    base_url="https://api.siliconflow.cn/v1", api_key="test")
+        with patch.object(translation, "OpenAI"), patch.object(translation, "_single_model_completion") as client:
+            client.return_value.choices[0].message.content = '[{"id": 1, "translation": "你好"}]'
+            row = schemas.Paragraph(id=1, start=0, end=1, original="Hello")
+            for settings in ({}, {"enable_thinking": False}, {"enable_thinking": True, "stream": True}):
+                with self.subTest(settings=settings):
+                    config = {**base, **settings}
+                    client.reset_mock()
+                    self.assertEqual(translation.translate(config, [row], []), {1: "你好"})
+                    translation.summarize(config, "en", [row])
+                    for call in client.call_args_list:
+                        self.assertEqual(call.kwargs.get("extra_body"),
+                                         {"enable_thinking": settings["enable_thinking"]}
+                                         if settings else None)
+                        self.assertEqual(call.kwargs.get("stream", False), settings.get("stream", False))

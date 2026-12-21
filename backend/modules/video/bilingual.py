@@ -84,7 +84,7 @@ def generate(task, language, source, config):
             if not chinese and not data.summary.get("translation"):
                 tasks._set_summary_task(task, progress=96, message="正在翻译原语言总结")
                 data.summary["translation"] = translation.complete(config,
-                    "将以下总结忠实翻译为简体中文，保留 Markdown 标题、段落和列表，只返回译文。", data.summary["original"], translating=True)
+                    "将以下总结忠实翻译为简体中文，保留 Markdown 标题、段落和列表，只返回译文。", data.summary["original"])
         except Exception:
             check()
             data.warnings.append("总结未完整生成，可重试。")
